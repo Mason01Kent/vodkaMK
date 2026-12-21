@@ -154,9 +154,11 @@ fn pipeline_keys() {
             section(BLOBS, "pub(crate) fn name(", "\n}"),
             section(BLOBS, "fn path_of(", "\n}"),
             section(CREATED, "const FILE:", "const STAGES:").trim(),
+            // Includes write_blend. The host tests pin the resulting
+            // pipeline and blob keys across reuse and eviction.
             section(HOST, "pub(crate) fn describe(", "#[cfg(test)]"),
         ],
-        "3f88bd2a41c58cf2603f4537b4f6b412052103f0639891dc9adc1b25206f0fc0",
+        "af5fe652584fb217da2cd664c2766e2620c796879a29440295275d51676047d0",
     );
     // Stage selection, shared SRVs and descriptor flags affect the serialized
     // root even before the first root parameter is pushed. Start at fn build(
