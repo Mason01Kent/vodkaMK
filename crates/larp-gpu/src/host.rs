@@ -21901,6 +21901,9 @@ struct Meter {
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
+    /// Frames since the last submit-ahead line, whose sums are of all of
+    /// them and not of the last second's.
+    submit_frames: u64,
     drawn: u64,
     card_copies: u64,
     card_barriers: u64,
@@ -21933,6 +21936,7 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
+            submit_frames: 0,
             drawn: crate::draw::drawn(),
             card_copies: inline_card_copies(),
             card_barriers: inline_card_barriers(),
@@ -22093,6 +22097,7 @@ impl Meter {
         }
         let drawn = crate::draw::drawn();
         let interval_frames = self.frames;
+        self.submit_frames += u64::from(interval_frames);
         let interval_draws = drawn - self.drawn;
         let interval_card_copies = card_copies_now - self.card_copies;
         let interval_card_barriers = card_barriers_now - self.card_barriers;
@@ -22302,7 +22307,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(std::mem::take(&mut self.submit_frames) as f64);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
