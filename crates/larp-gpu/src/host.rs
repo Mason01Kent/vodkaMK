@@ -1082,12 +1082,28 @@ struct CopySpan {
 fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<CopySpan> {
     let mut starts = Vec::with_capacity(places.len());
     starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
-        (len != 0).then_some((buffer, at, index, at.saturating_add(len)))
+        let end = at.saturating_add(len);
+        (at < end).then_some((buffer, at, index, end))
     }));
     starts.sort_unstable();
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        // Sorting can expose disjoint writes that arrived out of order.
+        // Stop before the first pair that needs last-writer resolution.
+        let prefix = buffer
+            .windows(2)
+            .position(|pair| pair[0].3 > pair[1].1)
+            .unwrap_or(buffer.len());
+        let (disjoint, buffer) = buffer.split_at(prefix);
+        spans.extend(
+            disjoint
+                .iter()
+                .map(|&(_, from, copy, to)| CopySpan { copy, from, to }),
+        );
+        if buffer.is_empty() {
+            continue;
+        }
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -1248,6 +1264,49 @@ mod copy_span_tests {
         let spans = copy_spans([(1, end - 8, 8), (1, end - 4, 8)].into_iter());
         let ranges: Vec<_> = spans.iter().map(|s| (s.copy, s.from, s.to)).collect();
         assert_eq!(ranges, [(0, end - 8, end - 4), (1, end - 4, end)]);
+    }
+
+    #[test]
+    fn disjoint_spans_saturate_at_the_end_and_skip_empty_ranges() {
+        let end = u64::MAX;
+        let spans = copy_spans([(0, end, 1), (0, end - 4, 8), (1, end, 1)].into_iter());
+        let ranges: Vec<_> = spans.iter().map(|s| (s.copy, s.from, s.to)).collect();
+        assert_eq!(ranges, [(1, end - 4, end)]);
+    }
+
+    #[test]
+    fn disjoint_prefix_stops_before_the_first_overwrite_per_buffer() {
+        // The first buffer has adjacent writes, a gap and a nested overwrite.
+        // The second arrives in reverse order. The third overlaps at once.
+        let uploads = [
+            (1, 8, 4),
+            (0, 4, 2),
+            (0, 10, 10),
+            (1, 0, 8),
+            (0, 0, 4),
+            (0, 14, 2),
+            (0, 4, 0),
+            (2, 0, 4),
+            (2, 0, 2),
+        ];
+        let spans: Vec<_> = copy_spans(uploads.into_iter())
+            .into_iter()
+            .map(|span| (span.copy, span.from, span.to))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (4, 0, 4),
+                (1, 4, 6),
+                (2, 10, 14),
+                (5, 14, 16),
+                (2, 16, 20),
+                (3, 0, 8),
+                (0, 8, 12),
+                (8, 0, 2),
+                (7, 2, 4),
+            ]
+        );
     }
 
     #[test]
