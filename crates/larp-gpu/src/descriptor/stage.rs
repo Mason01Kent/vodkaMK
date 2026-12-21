@@ -1037,7 +1037,21 @@ impl Hasher for KeyHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Byte-view records and texture descriptions reach us as byte
+        // slices. Mix a word at a time, even when the slice is unaligned.
+        let (words, mut tail) = bytes.as_chunks::<8>();
+        if !words.is_empty() {
+            self.write_usize(bytes.len());
+            for &word in words {
+                self.write_u64(u64::from_ne_bytes(word));
+            }
+            // An odd number of u32s leaves one more word to mix.
+            if let Some((word, rest)) = tail.split_first_chunk::<4>() {
+                self.write_u32(u32::from_ne_bytes(*word));
+                tail = rest;
+            }
+        }
+        for &b in tail {
             self.write_u64(u64::from(b));
         }
     }
@@ -4111,6 +4125,58 @@ pub(super) mod tests {
         sweep_mines(&registry, idle, |slots| free.append(slots));
         assert_eq!(free, [5]);
         assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_hasher_mixes_each_word_and_trailing_byte() {
+        let hash = |bytes: &[u8]| {
+            let mut h = KeyHasher::default();
+            h.write_usize(0x1234);
+            h.write(bytes);
+            h.finish()
+        };
+        let mut data: [u8; 65] = std::array::from_fn(|i| i as u8);
+        let mut expected = KeyHasher::default();
+        expected.write_usize(0x1234);
+        expected.write_usize(12);
+        expected.write_u64(u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
+        expected.write_u32(u32::from_ne_bytes([9, 10, 11, 12]));
+        assert_eq!(hash(&data[1..13]), expected.finish());
+
+        for len in 0..=64 {
+            let bytes = &mut data[1..1 + len];
+            let original = hash(bytes);
+            for i in 0..len {
+                bytes[i] ^= 0x80;
+                assert_ne!(hash(bytes), original, "length {len}, byte {i}");
+                bytes[i] ^= 0x80;
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_keys_survive_growth_and_borrowed_lookups() {
+        let mut views = crate::host::FastMap::default();
+        let mut descriptions = crate::host::FastMap::default();
+        for i in 0..128u32 {
+            views.insert((7usize, [1, 2, 3, u64::from(i)], 1u8), i);
+            let mut words = [0u32; 14];
+            words[13] = i;
+            descriptions.insert(words, i);
+        }
+        for i in 0..128u32 {
+            let record = [1, 2, 3, u64::from(i)];
+            assert_eq!(views.get(&(7, record, 1)), Some(&i));
+            assert_eq!(views.get(&(7, record, 0)), None);
+            assert_eq!(views.get(&(8, record, 1)), None);
+
+            let mut words = [0u32; 14];
+            words[13] = i;
+            assert_eq!(descriptions.get(words.as_slice()), Some(&i));
+            assert_eq!(descriptions.get(&words[..13]), None);
+            words[0] = 1;
+            assert_eq!(descriptions.get(words.as_slice()), None);
+        }
     }
 
     #[test]
