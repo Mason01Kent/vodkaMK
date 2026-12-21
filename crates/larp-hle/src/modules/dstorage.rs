@@ -811,6 +811,31 @@ fn spawn_workers(
 
 static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
 
+/// The primary and burst workers this run asks for. Read once, so the store
+/// opens one handle per worker before the first of them starts.
+fn pool_size() -> (usize, usize) {
+    static SIZE: OnceLock<(usize, usize)> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let explicit = std::env::var("LARP_DSTORAGE_WORKERS")
+            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+            .ok()
+            .and_then(|n| n.trim().parse::<usize>().ok());
+        worker_pool(
+            total_ram_gib(),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+            crate::modules::placement::background_ecores_count(),
+            explicit,
+            scheduling().topology_v2,
+        )
+    })
+}
+
+/// How many [`READER_SLOT`]s the workers use.
+fn reader_slots() -> usize {
+    let (workers, burst) = pool_size();
+    workers + burst
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -846,7 +871,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
-        let (workers, burst) = worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2);
+        let (workers, burst) = pool_size();
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,

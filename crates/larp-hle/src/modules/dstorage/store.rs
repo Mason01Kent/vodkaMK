@@ -379,7 +379,7 @@ fn identity() -> [u8; 32] {
 // its existing shard lock, before eviction can make the key unreachable.
 struct SegmentReader {
     data: std::fs::File,
-    slots: OnceLock<Box<[OnceLock<Option<std::fs::File>>]>>,
+    slots: OnceLock<Box<[Option<std::fs::File>]>>,
     last_used: AtomicU64,
 }
 
@@ -394,12 +394,23 @@ impl Eq for SegmentReader {}
 impl SegmentReader {
     // Separate synchronous file objects keep workers from serializing on
     // one Windows handle. All slots die with the last pinned location.
+    //
+    // A worker only takes a handle `prepare` opened. Opening one here made
+    // on-access scanners inspect the growing segment while a read waited:
+    // about 40 ms with several workers, against 0.02 ms on an empty file.
+    // A slot past the prepared ones shares the primary handle.
     fn reader(&self) -> &std::fs::File {
-        let (slot, count) = super::READER_SLOT.get();
-        let slots = self.slots.get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
-        slots.get(slot)
-            .and_then(|slot| slot.get_or_init(|| self.reopen()).as_ref())
+        let (slot, _) = super::READER_SLOT.get();
+        self.slots
+            .get()
+            .and_then(|slots| slots.get(slot)?.as_ref())
             .unwrap_or(&self.data)
+    }
+
+    /// Opens every worker's handle on the store's own thread, for a new
+    /// segment while it is still empty.
+    fn prepare(&self, count: usize) {
+        self.slots.get_or_init(|| (0..count).map(|_| self.reopen()).collect());
     }
 
     fn reopen(&self) -> Option<std::fs::File> {
@@ -744,6 +755,7 @@ fn open_segment(dir: &Path, id: u64, header: &[u8]) -> std::io::Result<Segment> 
         slots: OnceLock::new(),
         last_used: AtomicU64::new(0),
     });
+    reader.prepare(super::reader_slots());
     Ok(Segment {
         id,
         pair,
@@ -2358,6 +2370,38 @@ mod tests {
             let (a, b) = (worker(0), worker(1));
             assert_ne!(a.join().unwrap(), b.join().unwrap());
         });
+    }
+
+    #[test]
+    fn segment_handles_are_open_before_the_first_worker_read() {
+        use super::super::{READER_SLOT, reader_slots};
+        let dir = TempDir::new("prepared");
+        let store = Store::new(&dir.0, HEADER);
+        let mut files = load(&store, &dir.0).unwrap();
+        let file = fake_file("road.rpf");
+        let entry = zlib_entry(&file, 1, &[5; 1024]);
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        let check = |segment: &Segment| {
+            let slots = segment.reader.slots.get().expect("prepared by the store");
+            assert_eq!(slots.len(), reader_slots());
+            assert!(slots.iter().all(Option::is_some));
+        };
+        check(&files.segments[0]);
+        // A thread past the prepared slots shares the primary handle.
+        let reader = &files.segments[0].reader;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                READER_SLOT.set((reader_slots(), reader_slots() + 1));
+                assert!(std::ptr::eq(reader.reader(), &reader.data));
+            });
+        });
+        drop(files);
+        // A segment kept from an earlier run is prepared while loading.
+        let reloaded = Store::new(&dir.0, HEADER);
+        let files = load(&reloaded, &dir.0).unwrap();
+        check(&files.segments[0]);
+        let hit = Wanted { key: entry.key, file: &file };
+        assert_eq!(hit.get_from(&reloaded).unwrap().bytes(), &[5; 1024]);
     }
 
     #[test]
