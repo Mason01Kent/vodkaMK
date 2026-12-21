@@ -234,13 +234,25 @@ fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), 
     })
 }
 
+/// The most `LARP_INFLATE_CACHE_MB` can ask for.
+const MOST_MB: usize = 12 * 1024;
+
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
-        Some(48..) => 768,
+        // Windows reports a little under the installed size (47 for 48 GB),
+        // as the 15 below allows for on a 16 GB machine.
+        Some(47..) => 768,
         Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,
     }
+}
+
+/// An explicit budget, up to the old 2 GiB limit or a quarter of the PC's
+/// memory where that is more: the title and the layer need the rest.
+fn asked_mb(mb: usize, ram: Option<u64>) -> usize {
+    let quarter = ram.map_or(0, |gib| (gib as usize).saturating_mul(1024) / 4);
+    mb.min(quarter.clamp(2048, MOST_MB))
 }
 
 fn budget() -> usize {
@@ -253,8 +265,7 @@ fn budget() -> usize {
         let mb = std::env::var("LARP_INFLATE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
-            .min(2048);
+            .map_or_else(|| budget_mb(super::total_ram_gib()), |mb| asked_mb(mb, super::total_ram_gib()));
         tracing::info!(mb, "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
     })
@@ -1390,6 +1401,15 @@ pub(super) mod tests {
         cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut Vec::new());
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
+        for (ram, mb) in [(15, 192), (16, 192), (23, 192), (31, 512), (46, 512), (47, 768), (48, 768), (63, 768)] {
+            assert_eq!(budget_mb(Some(ram)), mb, "{ram} GiB reported");
+        }
+        assert_eq!(asked_mb(1024, Some(8)), 1024);
+        assert_eq!(asked_mb(8192, Some(8)), 2048, "the old limit still holds on small machines");
+        assert_eq!(asked_mb(8192, None), 2048);
+        assert_eq!(asked_mb(8192, Some(47)), 8192);
+        assert_eq!(asked_mb(usize::MAX, Some(47)), 47 * 256);
+        assert_eq!(asked_mb(usize::MAX, Some(128)), MOST_MB);
     }
 
     #[test]
