@@ -4655,6 +4655,9 @@ mod read_tests;
 mod volume_tests;
 
 #[cfg(test)]
+pub(crate) use loaded_tests::buffer as test_buffer;
+
+#[cfg(test)]
 mod loaded_tests {
     use super::*;
 
@@ -4664,7 +4667,7 @@ mod loaded_tests {
 
     // An inert, immortal COM buffer. Only AddRef and Release are used: no
     // device, driver, allocator or GPU is involved in testing Op::Upload.
-    fn buffer() -> ID3D12Resource {
+    pub(crate) fn buffer() -> ID3D12Resource {
         use std::ffi::c_void;
         use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, PCWSTR};
         type Ptr = *mut c_void;

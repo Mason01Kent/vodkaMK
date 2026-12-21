@@ -292,6 +292,7 @@ pub(super) fn release_back(this: This) -> bool {
         // were settled and closed at each cut, the tail at title close.
         if !list.taken {
             list.tables_done();
+            list.state.release_back_buffers();
         }
         host = list.host.take();
         pristine = list.pristine;
@@ -3847,6 +3848,17 @@ mod legacy_tests {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+pub(crate) fn release_back_for_test(state: &mut Box<crate::draw::State>) {
+    let mut back = back_list_boxed(0);
+    let list = back.recorded.get_mut().unwrap();
+    list.pristine = false;
+    list.closed = true;
+    std::mem::swap(&mut list.state, state);
+    assert!(!release_back((&raw const *back).cast()));
+    std::mem::swap(&mut back.recorded.get_mut().unwrap().state, state);
+}
 
 #[cfg(test)]
 mod lease_tests {
