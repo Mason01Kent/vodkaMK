@@ -650,11 +650,27 @@ fn current_inputs<'a, T>(lock: &'a Mutex<T>, epoch: &AtomicU64, captured: u64) -
 static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
 
 fn take_submitted() -> Option<Inputs> {
+    take_submitted_or_why().ok()
+}
+
+/// [`take_submitted`], or why there are none, for the log.
+fn take_submitted_or_why() -> Result<Inputs, &'static str> {
     let submitted = held(&SUBMITTED).take();
     if matches!(submitted, Some(None)) && crate::framewarp::active() {
         crate::framewarp::missed_present();
     }
-    submitted.flatten()
+    submitted_or_why(submitted)
+}
+
+/// `no_inputs`: no upscaler dispatch before this present, as in a menu.
+/// `input_miss`: there was one, and its inputs could not be had, which in
+/// play costs the frame its generated ones.
+fn submitted_or_why<T>(submitted: Option<Option<T>>) -> Result<T, &'static str> {
+    match submitted {
+        Some(Some(inputs)) => Ok(inputs),
+        Some(None) => Err("input_miss"),
+        None => Err("no_inputs"),
+    }
 }
 
 /// `None` means no earlier dispatch. A failed copy, like an explicit cut,
@@ -2483,7 +2499,7 @@ fn streamline_frame(
         );
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let inputs = take_submitted();
+    let inputs = take_submitted_or_why();
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
     let mut side = held(&SL_SIDE);
@@ -2508,7 +2524,10 @@ fn streamline_frame(
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let inputs = match inputs {
+        Ok(inputs) => inputs,
+        Err(why) => return off(&mut earlier, &NO_INPUTS, why),
+    };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
     };
@@ -3118,6 +3137,14 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_inputs_say_whether_there_was_a_dispatch() {
+        use super::submitted_or_why;
+        assert_eq!(submitted_or_why(Some(Some(7))), Ok(7));
+        assert_eq!(submitted_or_why::<u8>(Some(None)), Err("input_miss"));
+        assert_eq!(submitted_or_why::<u8>(None), Err("no_inputs"));
+    }
+
     #[test]
     fn only_pausing_dlss_keeps_streamline_resources() {
         use super::{Generator, retain_when_off};
