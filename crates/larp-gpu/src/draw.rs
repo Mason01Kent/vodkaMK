@@ -20410,7 +20410,7 @@ mod tests {
         assert_eq!((s.own_cache_list, s.own_table_cache[&(0xbeef, 0, 1)].place), (5, (0xbeef, 64, 8)));
         assert_eq!(s.fed_srv_pad_cache[&(0x1004, 4, 16)], 0x2100);
         assert!(s.kept_list == 5 && s.kept_ptrs.contains(&0x1234) && s.noted_pipelines.contains(&0x1234));
-        assert!(s.in_upload_block(0x6010));
+        assert!(UploadBlock::at_mut(&mut s.upload_blocks, 0x6010).is_some());
         assert_eq!(s.part, 2);
         // But not what its input buffers were recorded from: the title's are
         // none again, and the next draw that reads them records them.
