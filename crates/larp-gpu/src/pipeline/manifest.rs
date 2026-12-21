@@ -247,6 +247,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
     "LARP_SUBMIT_AHEAD",
+    "LARP_SUBMIT_AHEAD_PRIORITY",
     // Which thread waits for a submission's lists.
     "LARP_SUBMIT_AHEAD_TRANSLATE",
     "LARP_HIDE_PIPELINE_BANNER",
@@ -1443,6 +1444,7 @@ mod tests {
             "LARP_THIN_TAIL_BOOST",
             "LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX",
             "LARP_THIN_BACKGROUND_PHASE", "LARP_THIN_EARLY_LARGE", "LARP_SUBMIT_AHEAD_TRANSLATE",
+            "LARP_SUBMIT_AHEAD_PRIORITY",
         ] {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));

@@ -238,10 +238,15 @@ fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    let (priority, name) = worker_priority(std::env::var("LARP_SUBMIT_AHEAD_PRIORITY").ok().as_deref());
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
-    unsafe {
-        use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    let set = unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        SetThreadPriority(GetCurrentThread(), priority)
+    };
+    match set {
+        Ok(()) => tracing::info!("submit ahead: worker priority {name} (LARP_SUBMIT_AHEAD_PRIORITY)"),
+        Err(e) => tracing::warn!(error = %e, "submit ahead: worker priority {name} refused (LARP_SUBMIT_AHEAD_PRIORITY)"),
     }
     loop {
         let (work, at) = {
@@ -315,9 +320,33 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// `LARP_SUBMIT_AHEAD_PRIORITY=above|normal` lowers the worker from HIGHEST,
+/// where the audio workers (`larp-apu-*`, `larp-dsp-*`) run too: on a full
+/// processor it can keep their jobs waiting.
+fn worker_priority(asked: Option<&str>) -> (windows::Win32::System::Threading::THREAD_PRIORITY, &'static str) {
+    use windows::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    };
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("above") => (THREAD_PRIORITY_ABOVE_NORMAL, "above normal"),
+        Some("normal") => (THREAD_PRIORITY_NORMAL, "normal"),
+        _ => (THREAD_PRIORITY_HIGHEST, "highest"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, opted_value, push, wait_all, worker_priority};
+
+    #[test]
+    fn worker_priority_stays_highest_unless_lowered_by_name() {
+        for asked in [None, Some(""), Some("1"), Some("highest"), Some("time_critical")] {
+            assert_eq!(worker_priority(asked).1, "highest");
+        }
+        assert_eq!(worker_priority(Some(" Above ")).1, "above normal");
+        assert_eq!(worker_priority(Some("normal")).1, "normal");
+    }
+
     use std::sync::{Arc, Mutex};
 
     #[test]
