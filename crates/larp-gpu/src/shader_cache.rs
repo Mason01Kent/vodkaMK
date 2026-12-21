@@ -784,6 +784,27 @@ impl Opened {
         trust
     }
 }
+/// Whether a distrust marker is there, or cannot be told to be absent. A scanner or another
+/// handle can refuse a look for a moment, and one refusal gave up the cached shaders for the
+/// run without a word: look again shortly. A look that keeps failing still distrusts.
+fn marker_stands(
+    mut look: impl FnMut() -> std::io::Result<()>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> bool {
+    const AGAIN: u32 = 3;
+    for left in (0..=AGAIN).rev() {
+        match look() {
+            Ok(()) => return true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) if left != 0 => wait(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                tracing::warn!(%error, "shader cache: cannot check the distrust marker; output-keyed shaders are not reused in this run");
+            }
+        }
+    }
+    true
+}
+
 struct Trust {
     marker: PathBuf,
     rejected: AtomicBool,
@@ -808,7 +829,7 @@ impl Trust {
         !self.rejected.load(Ordering::Acquire)
     }
     fn check_marker(&self) {
-        if !matches!(std::fs::symlink_metadata(&self.marker),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        if marker_stands(|| std::fs::symlink_metadata(&self.marker).map(drop), std::thread::sleep) {
             let _guard = self.publication.lock().unwrap();
             self.rejected.store(true, Ordering::Release);
         }
@@ -2153,6 +2174,30 @@ mod tests {
         blocked.reject(b"container", Variant::Base, lookup.basis, None);
         assert!(!blocked.trusted());
         assert!(!blocked.marker.exists());
+    }
+
+    #[test]
+    fn a_marker_look_is_tried_again_and_still_fails_closed() {
+        use std::io::{Error, ErrorKind::{NotFound, PermissionDenied}};
+        let run = |answers: &[Option<std::io::ErrorKind>]| {
+            let (mut looks, mut waits) = (0, 0);
+            let stands = marker_stands(
+                || {
+                    let answer = answers[looks.min(answers.len() - 1)];
+                    looks += 1;
+                    answer.map_or(Ok(()), |kind| Err(Error::from(kind)))
+                },
+                |_| waits += 1,
+            );
+            (stands, looks, waits)
+        };
+        assert_eq!(run(&[Some(NotFound)]), (false, 1, 0));
+        assert_eq!(run(&[None]), (true, 1, 0));
+        // Refused for a moment: the answer after it counts, either way.
+        assert_eq!(run(&[Some(PermissionDenied), Some(NotFound)]), (false, 2, 1));
+        assert_eq!(run(&[Some(PermissionDenied), None]), (true, 2, 1));
+        // Refused every time: distrusted, after a bounded wait.
+        assert_eq!(run(&[Some(PermissionDenied)]), (true, 4, 3));
     }
 
     #[test]
