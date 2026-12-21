@@ -5776,6 +5776,14 @@ impl HeapPassGate {
         }
     }
 
+    // A pass can finish after the fast check. Read the owner before
+    // rechecking completion so a closer that sees the next owner also
+    // sees what its predecessor finished. Some(0) means no current owner.
+    fn pending_owner(&self, stamp: u64) -> Option<u64> {
+        let active = self.in_flight.load(Ordering::Acquire);
+        (self.completed.load(Ordering::Acquire) < stamp).then_some(active)
+    }
+
     fn turn(&self, stamp: u64, wait: bool) -> PassTurn<'_> {
         loop {
             if self.completed.load(Ordering::Acquire) >= stamp {
@@ -5796,7 +5804,9 @@ impl HeapPassGate {
                 self.in_flight.store(stamp, Ordering::Release);
                 return PassTurn::Run(PassRun { gate: self, stamp, finished: false, _lock: guard });
             }
-            let active = self.in_flight.load(Ordering::Acquire);
+            let Some(active) = self.pending_owner(stamp) else {
+                return PassTurn::Done;
+            };
             if active >= stamp {
                 // SAFETY: `in_flight` and `active` are live aligned 8-byte values.
                 unsafe {
@@ -5907,6 +5917,29 @@ mod heap_pass_tests {
             for wait in [false, true] {
                 assert!(matches!(gate.turn(stamp, wait), PassTurn::Done));
             }
+        }
+    }
+
+    #[test]
+    fn a_later_owner_only_delays_unfinished_stamps() {
+        for finish in [false, true] {
+            let gate = HeapPassGate::new();
+            let old = start(&gate, 7);
+            assert!(matches!(gate.turn(7, false), PassTurn::Owed));
+            assert_eq!(gate.pending_owner(7), Some(7));
+
+            // The closer paused after seeing the debt, before reading the owner.
+            if finish {
+                old.finish();
+            } else {
+                drop(old);
+            }
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(0) });
+            let next = start(&gate, 8);
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(8) });
+            assert_eq!(gate.pending_owner(8), Some(8));
+            next.finish();
+            assert_eq!(gate.pending_owner(7), None);
         }
     }
 
