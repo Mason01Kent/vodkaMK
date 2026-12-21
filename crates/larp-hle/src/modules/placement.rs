@@ -955,8 +955,49 @@ fn priority_opt_in(value: Option<&str>) -> bool {
 /// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
 /// so the runner scopes the boost to the title's actual render phases.
 pub fn recording_priority_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+    recording_priority() != RecordPriority::Off
+}
+
+/// What `LARP_RECORD_PRIORITY` asks for while a render phase is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordPriority {
+    Off,
+    /// `1`: up to HIGHEST, within [`title_priority_max`].
+    Capped,
+    /// `highest`: HIGHEST for the phase alone, past that cap. On 6 fast cores
+    /// the cap is ABOVE_NORMAL, where the list translators already run, so
+    /// `1` gives recording no lead there. The cap keeps the title's workers
+    /// from holding a core all the time, which a phase's scope does not do.
+    Highest,
+}
+
+impl RecordPriority {
+    fn parse(value: Option<&str>) -> Self {
+        if value.is_some_and(|s| s.trim().eq_ignore_ascii_case("highest")) {
+            Self::Highest
+        } else if priority_opt_in(value) {
+            Self::Capped
+        } else {
+            Self::Off
+        }
+    }
+
+    fn cap(self, title: Option<i32>) -> Option<i32> {
+        if self == Self::Highest { None } else { title }
+    }
+}
+
+fn recording_priority() -> RecordPriority {
+    static ASKED: OnceLock<RecordPriority> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = RecordPriority::parse(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref());
+        if asked != RecordPriority::Off {
+            // Not the title's cap: asked for before the threads are placed,
+            // [`title_priority_max`] would keep the wrong one for the run.
+            tracing::info!(?asked, "thread placement: recording priority (LARP_RECORD_PRIORITY)");
+        }
+        asked
+    })
 }
 
 /// Preserve the title's priority cap and any priority change during a phase.
@@ -969,7 +1010,7 @@ pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
     // SAFETY: the pseudo-handle is used synchronously on the calling thread.
     let thread = unsafe { GetCurrentThread() };
     record_at_priority(
-        title_priority_max(),
+        recording_priority().cap(title_priority_max()),
         || unsafe { GetThreadPriority(thread) },
         |priority| unsafe { SetThreadPriority(thread, priority) != 0 },
         record,
@@ -1542,6 +1583,25 @@ pub(crate) mod tests {
         }
         for value in [" 1 ", "ON", "true"] {
             assert!(super::priority_opt_in(Some(value)));
+        }
+    }
+
+    #[test]
+    fn recording_priority_highest_lifts_the_cap_only_when_named() {
+        use super::RecordPriority::{Capped, Highest, Off};
+        for (value, expected) in [
+            (None, Off),
+            (Some("0"), Off),
+            (Some("high"), Off),
+            (Some("1"), Capped),
+            (Some(" on "), Capped),
+            (Some(" Highest "), Highest),
+        ] {
+            assert_eq!(super::RecordPriority::parse(value), expected);
+        }
+        for title in [None, Some(1), Some(-2)] {
+            assert_eq!(Capped.cap(title), title);
+            assert_eq!(Highest.cap(title), None);
         }
     }
 
