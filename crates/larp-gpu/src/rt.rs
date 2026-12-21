@@ -1852,7 +1852,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(super::title_scratch(0, &[], 256, true).is_err());
+        assert!(super::title_scratch(0, &[], 256, true, &mut super::ScratchMemo::new()).is_err());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -4091,6 +4091,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
+    let mut scratch_memo = ScratchMemo::new();
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -4125,8 +4126,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let scratch_need = job.scratch_size(standing.is_some());
             let full_tlas = job.top && ready.rt_host.full_tlas_builds;
-            let Ok(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need, full_tlas)
-            else { continue };
+            let Ok(scratch) = title_scratch(
+                scratches[i as usize], &ordered_scratches, scratch_need, full_tlas, &mut scratch_memo,
+            ) else { continue };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = scratch;
@@ -4140,6 +4142,78 @@ impl Job {
     fn scratch_size(&self, updating: bool) -> u64 {
         if updating { self.info.UpdateScratchDataSizeInBytes } else { self.info.ScratchDataSizeInBytes }
     }
+}
+
+/// The scratch buffer found for the build before, in one call: the title hands the builds of
+/// a batch one range after another of the same buffer, and each looked it up in the table of
+/// title buffers, under its lock. An answer stands for the span
+/// [`crate::shadow::try_find_with_span`] gives it, until the buffers change
+/// ([`crate::descriptor::stage::buffer_seq`]), as in the draw state's memo.
+struct ScratchMemo<T> {
+    seq: u64,
+    /// It answers an address `a` with `from <= a < until` and `a < end`.
+    span: (u64, u64, u64),
+    copy: Option<T>,
+}
+
+impl<T: Clone> ScratchMemo<T> {
+    fn new() -> Self {
+        Self { seq: 0, span: (0, 0, 0), copy: None }
+    }
+
+    /// The copy at `at`: the one kept (`again` is told), or what `look` finds, then kept.
+    fn find(
+        &mut self,
+        at: u64,
+        seq: u64,
+        again: impl FnOnce(&T),
+        look: impl FnOnce() -> Option<(T, u64, u64, u64)>,
+    ) -> Option<T> {
+        let (from, until, end) = self.span;
+        if let Some(copy) = &self.copy
+            && self.seq == seq
+            && from <= at
+            && at < until
+            && at < end
+        {
+            again(copy);
+            return Some(copy.clone());
+        }
+        self.copy = None;
+        let (copy, from, until, end) = look()?;
+        *self = Self { seq, span: (from, until, end), copy: Some(copy.clone()) };
+        Some(copy)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_memo_answers_its_span_until_the_buffers_change() {
+    use std::cell::Cell;
+    let (looks, agains) = (Cell::new(0), Cell::new(0));
+    let mut memo = ScratchMemo::new();
+    let mut ask = |at: u64, seq: u64, found: Option<(char, u64, u64, u64)>| {
+        memo.find(at, seq, |_| agains.set(agains.get() + 1), || {
+            looks.set(looks.get() + 1);
+            found
+        })
+    };
+    let a = Some(('a', 0x1000, 0x3000, 0x2000));
+    let b = Some(('b', 0x3000, 0x4000, 0x4000));
+    assert_eq!(ask(0x1000, 7, a), Some('a'));
+    assert_eq!(ask(0x1100, 7, b), Some('a'));
+    assert_eq!((looks.get(), agains.get()), (1, 1));
+    // Past the buffer's end, though no other begins before `until`.
+    assert_eq!(ask(0x2000, 7, None), None);
+    // A miss keeps nothing, not even what stood before it.
+    assert_eq!(ask(0x1000, 7, a), Some('a'));
+    assert_eq!(looks.get(), 3);
+    // The buffers changed: the same address is another buffer's.
+    assert_eq!(ask(0x1000, 8, Some(('c', 0x1000, 0x1001, 0x1001))), Some('c'));
+    // An answer for one address alone.
+    assert_eq!(ask(0x1001, 8, b), Some('b'));
+    assert_eq!(ask(0x3fff, 8, None), Some('b'));
+    assert_eq!((looks.get(), agains.get()), (5, 2));
 }
 
 /// Reject only this build, before changing any standing structure or instance array.
@@ -4169,12 +4243,21 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when missing, unowned or misaligned. A short range is refused
 /// except for full TLAS builds, which can use private scratch (Ok(None)).
-fn title_scratch(at: u64, all: &[u64], need: u64, full_tlas: bool) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
+fn title_scratch(
+    at: u64,
+    all: &[u64],
+    need: u64,
+    full_tlas: bool,
+    memo: &mut ScratchMemo<Arc<crate::shadow::Shadow>>,
+) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return Err(());
     }
-    let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+    // Read before the lookup: a change of the buffers during it ends the answer.
+    let seq = crate::descriptor::stage::buffer_seq();
+    let copy = memo.find(at, seq, |c| c.used_again(), || crate::shadow::try_find_with_span(at, 1).ok().flatten());
+    let Some(copy) = copy.filter(|c| c.owned()) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
