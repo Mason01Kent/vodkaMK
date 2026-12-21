@@ -4182,7 +4182,9 @@ fn spawn_worker(
                     return;
                 };
                 job.prepare();
-                worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
+                worker_makes(&job.p, asked, |p| {
+                    super::blobs::publish_before_wait(job.requested, || p.make(prebind_on_worker));
+                });
             }
         });
     spawned

@@ -945,6 +945,56 @@ fn room_patience() -> Duration {
     if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
 }
 
+enum WriterWait {
+    Normal,
+    AfterDraw,
+    Held { name: String, blob: Arc<[u8]>, replace: bool },
+}
+
+thread_local! {
+    static WRITER_WAIT: RefCell<WriterWait> = const { RefCell::new(WriterWait::Normal) };
+}
+
+// A worker serving a draw can have the host PSO in hand and still
+// block its publication for ROOM_PATIENCE. Hold just that worker's
+// existing blob across publication, then wait on the same worker before
+// it retires the job or takes another one. No extra queue or writer.
+pub(super) fn publish_before_wait(requested: bool, make: impl FnOnce()) {
+    publish(requested, make, |name, blob, replace| queue(&name, blob, replace));
+}
+
+fn publish(requested: bool, make: impl FnOnce(), save: impl FnOnce(String, Arc<[u8]>, bool)) {
+    if !requested {
+        return make();
+    }
+    struct Restore(WriterWait);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WRITER_WAIT.replace(std::mem::replace(&mut self.0, WriterWait::Normal));
+        }
+    }
+    let _restore = Restore(WRITER_WAIT.replace(WriterWait::AfterDraw));
+    make();
+    if let WriterWait::Held { name, blob, replace } = WRITER_WAIT.replace(WriterWait::Normal) {
+        save(name, blob, replace);
+    }
+}
+
+// None means the worker will retry after the draw has its answer.
+// The normal path, including an oversized blob alone, still reserves
+// and hands off immediately whenever the bytes fit.
+fn admit(
+    gate: &ByteGate, cap: u64, patience: Duration, name: &str, blob: &Arc<[u8]>, replace: bool,
+) -> Option<bool> {
+    let defer = !patience.is_zero() && WRITER_WAIT.with_borrow(|w| matches!(w, WriterWait::AfterDraw));
+    let room = gate.acquire(blob.len() as u64, cap, if defer { Duration::ZERO } else { patience });
+    if !room && defer {
+        WRITER_WAIT.replace(WriterWait::Held { name: name.to_owned(), blob: Arc::clone(blob), replace });
+        return None;
+    }
+    Some(room)
+}
+
 /// What the writers' queue may hold: an eighth of the commit headroom
 /// (`crate::host::available_commit_headroom`), between [`QUEUE_FLOOR`] and
 /// [`QUEUE_CAP`]; the cap if the headroom is not known.
@@ -1019,11 +1069,10 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
 /// room in this thread's patience ([`room_patience`]: a worker's
 /// [`ROOM_PATIENCE`], none for a title thread) is not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
-    let len = blob.len() as u64;
     let cap = queue_cap(crate::host::available_commit_headroom());
     let patience = room_patience();
     let began = Instant::now();
-    let room = QUEUED_BYTES.acquire(len, cap, patience);
+    let Some(room) = admit(&QUEUED_BYTES, cap, patience, name, &blob, replace) else { return };
     let waited = began.elapsed();
     if waited >= Duration::from_millis(1) {
         COUNTS.room_wait.add(waited);
@@ -1616,6 +1665,73 @@ mod tests {
         assert_eq!(gate.queued(), 500, "a blob refused room is not counted");
         gate.release(500);
         assert!(gate.acquire(1, 100, Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn requested_worker_publishes_before_waiting_for_blob_space() {
+        let gate = ByteGate::new();
+        let blob: Arc<[u8]> = Arc::from([3u8; 8]);
+        let published = std::cell::Cell::new(false);
+        let saved = std::cell::Cell::new(false);
+        assert!(gate.acquire(10, 12, Duration::ZERO));
+        publish(
+            true,
+            || {
+                // The writer cannot drain until publication in this fixture.
+                assert_eq!(admit(&gate, 12, ROOM_PATIENCE, "a", &blob, true), None);
+                assert_eq!(gate.queued(), 10);
+                published.set(true);
+            },
+            |name, held, replace| {
+                assert!(published.get());
+                assert_eq!(name, "a");
+                assert!(replace && Arc::ptr_eq(&held, &blob));
+                gate.release(10);
+                assert_eq!(admit(&gate, 12, ROOM_PATIENCE, &name, &held, replace), Some(true));
+                assert_eq!(gate.queued(), 8);
+                gate.release(8);
+                saved.set(true);
+            },
+        );
+        assert!(saved.get());
+        assert_eq!(gate.queued(), 0);
+    }
+
+    #[test]
+    fn an_admitted_blob_and_a_title_thread_never_defer() {
+        let gate = ByteGate::new();
+        let blob: Arc<[u8]> = Arc::from([0u8; 8]);
+        publish(
+            true,
+            || {
+                assert_eq!(admit(&gate, 4, ROOM_PATIENCE, "a", &blob, false), Some(true));
+                assert_eq!(admit(&gate, 4, Duration::ZERO, "b", &blob, false), Some(false));
+            },
+            |_, _, _| panic!("unexpected deferred write"),
+        );
+        assert_eq!(gate.queued(), 8);
+        gate.release(8);
+    }
+
+    #[test]
+    fn an_interrupted_request_cannot_leak_to_the_next_job() {
+        let gate = ByteGate::new();
+        let blob: Arc<[u8]> = Arc::from([0u8; 8]);
+        assert!(gate.acquire(8, 8, Duration::ZERO));
+        let result = std::panic::catch_unwind(|| {
+            publish(
+                true,
+                || {
+                    assert_eq!(admit(&gate, 8, ROOM_PATIENCE, "a", &blob, false), None);
+                    panic!("interrupted creation");
+                },
+                |_, _, _| unreachable!(),
+            );
+        });
+        assert!(result.is_err());
+        assert_eq!(Arc::strong_count(&blob), 1);
+        assert_eq!(admit(&gate, 8, Duration::from_millis(1), "b", &blob, false), Some(false));
+        gate.release(8);
     }
 
     #[test]
