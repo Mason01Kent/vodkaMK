@@ -422,24 +422,69 @@ impl Drop for Range {
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
 /// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs(BTreeMap<u64, u64>);
+struct Runs {
+    free: BTreeMap<u64, u64>,
+    /// Every run starting before `resume` has at most `prefix_max` bytes.
+    /// Use `u64::MAX` when the bound covers the whole map.
+    resume: u64,
+    prefix_max: u64,
+}
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs(BTreeMap::from([(0, len)]))
+        Runs {
+            free: BTreeMap::from([(0, len)]),
+            resume: 0,
+            prefix_max: 0,
+        }
     }
 
-    fn can_fit(&self, len: u64) -> bool {
-        self.0.values().any(|&free| free >= len)
+    /// Skip the prefix only if even its upper bound is too small. A smaller
+    /// request can still take an earlier run without invalidating the bound:
+    /// taking bytes only shortens a run and moves its start to the right.
+    fn find(&mut self, len: u64) -> Option<u64> {
+        if self.free.len() <= 1 {
+            let (&at, &free) = self.free.first_key_value()?;
+            return (free >= len).then_some(at);
+        }
+        let start = if len > self.prefix_max {
+            self.resume
+        } else {
+            0
+        };
+        if start == u64::MAX {
+            return None;
+        }
+        let mut largest = if start == 0 { 0 } else { self.prefix_max };
+        for (&at, &free) in self.free.range(start..) {
+            if free < len {
+                largest = largest.max(free);
+                continue;
+            }
+            if at >= self.resume {
+                self.resume = at;
+                self.prefix_max = largest;
+            }
+            return Some(at);
+        }
+        self.resume = u64::MAX;
+        self.prefix_max = largest;
+        None
     }
 
-    /// The first free run of `len` bytes.
+    /// Take `len` bytes from the first run that fits.
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
-        self.0.remove(&at);
+        let at = self.find(len)?;
+        self.take_at(at, len)
+    }
+
+    /// Consume a run selected by find while the same pool or slab lock is held.
+    fn take_at(&mut self, at: u64, len: u64) -> Option<u64> {
+        let free = self.free.remove(&at)?;
+        debug_assert!(free >= len);
         if free > len {
-            self.0.insert(at + len, free - len);
+            self.free.insert(at + len, free - len);
         }
         Some(at)
     }
@@ -447,17 +492,93 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+        if let Some((&before, &l)) = self.free.range(..at).next_back()
             && before + l == at
         {
-            self.0.remove(&before);
+            self.free.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.0.remove(&(at + len)) {
+        if let Some(l) = self.free.remove(&(at + len)) {
             n += l;
         }
-        self.0.insert(from, n);
+        // A returned range can join both neighbours. Check the combined
+        // run before letting a later search skip it.
+        if from < self.resume && n > self.prefix_max {
+            self.resume = from;
+        }
+        self.free.insert(from, n);
+    }
+}
+
+#[cfg(test)]
+mod runs_tests {
+    use super::Runs;
+
+    #[test]
+    fn first_fit_after_a_miss_and_a_two_sided_merge() {
+        let mut runs = Runs::new(256);
+        assert_eq!(runs.take(272), None);
+        for i in 0..8 {
+            assert_eq!(runs.take(32), Some(i * 32));
+        }
+        assert_eq!(runs.take(16), None);
+        for at in [32, 96, 160] {
+            runs.give(at, 32);
+        }
+        assert_eq!(runs.take(48), None);
+        assert_eq!(runs.take(64), None);
+        assert_eq!(runs.take(32), Some(32));
+        runs.give(32, 32);
+        runs.give(64, 32);
+        assert_eq!(runs.take(80), Some(32));
+        assert_eq!(runs.take(16), Some(112));
+        assert_eq!(runs.take(32), Some(160));
+    }
+
+    #[test]
+    fn probing_an_unselected_slab_keeps_earlier_runs_available() {
+        let mut runs = Runs::new(512);
+        for i in 0..4 {
+            assert_eq!(runs.take(64), Some(i * 64));
+        }
+        runs.give(0, 64);
+        runs.give(128, 64);
+        assert_eq!(runs.find(128), Some(256));
+        assert_eq!(runs.find(320), None);
+        assert_eq!(runs.find(256), Some(256));
+        assert_eq!(runs.take(32), Some(0));
+        runs.give(64, 64);
+        assert_eq!(runs.take(160), Some(32));
+        assert_eq!(runs.take(256), Some(256));
+    }
+
+    #[test]
+    fn first_fit_matches_a_linear_search_during_reuse() {
+        let mut runs = Runs::new(4096);
+        let mut live = [None; 64];
+        let mut seed = 1u32;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let slot = &mut live[(seed >> 26) as usize];
+            if let Some((at, len)) = slot.take() {
+                runs.give(at, len);
+            }
+            let len = u64::from(1 + (seed >> 16) % 12) * 16;
+            let first = runs
+                .free
+                .iter()
+                .find(|&(_, &n)| n >= len)
+                .map(|(&at, _)| at);
+            assert_eq!(runs.find(len), first);
+            let taken = runs.take(len);
+            assert_eq!(taken, first);
+            *slot = taken.map(|at| (at, len));
+        }
+        for (at, len) in live.into_iter().flatten() {
+            runs.give(at, len);
+        }
+        assert_eq!(runs.take(4096), Some(0));
     }
 }
 
@@ -2966,11 +3087,20 @@ impl Lease {
         } else if segregate {
             // Keep short-lived builds out of compacted slabs. Fill holes in
             // the busiest compatible slab first so quieter slabs can drain.
-            let best = s.by_id.iter()
-                .filter(|(_, b)| !b.own && b.compacted == compacted && b.len - b.used >= len && b.free.can_fit(len))
-                .max_by_key(|(_, b)| b.used)
-                .map(|(&id, _)| id);
-            best.and_then(|id| s.by_id.get_mut(&id)?.free.take(len).map(|at| (id, at)))
+            // Prefer the later slab ID on a tie. Only
+            // consume the chosen run after probing the compatible slabs.
+            let mut best = None;
+            let mut most = 0;
+            for (&id, b) in &mut s.by_id {
+                if b.own || b.compacted != compacted || b.used < most || b.len - b.used < len {
+                    continue;
+                }
+                if let Some(at) = b.free.find(len) {
+                    most = b.used;
+                    best = Some((id, &mut b.free, at));
+                }
+            }
+            best.and_then(|(id, free, at)| free.take_at(at, len).map(|at| (id, at)))
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
@@ -9616,6 +9746,26 @@ mod prebuilt_tests {
                 assert_eq!(memory().slab_count, 1);
                 assert!(slabs().by_id[&packed[0].slab].compacted);
             }
+        });
+    }
+
+    #[test]
+    fn equally_full_slabs_prefer_the_later_compatible_one() {
+        with_slabs(|device| {
+            let regular = slab_size(true);
+            let take = |len| {
+                Lease::take_with(len, false, false, true, regular, |n, _| warp_buffer_of(device, n)).unwrap()
+            };
+            let first = take(regular / 2);
+            let gap = take(regular / 2);
+            let second = take(regular / 2);
+            assert_ne!(first.slab, second.slab);
+            drop(gap);
+            let chosen = take(regular / 4);
+            assert_eq!(chosen.slab, second.slab);
+            assert_eq!(chosen.at, regular / 2);
+            let other = take(regular / 2);
+            assert_eq!(other.slab, first.slab);
         });
     }
 
