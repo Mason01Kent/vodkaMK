@@ -667,7 +667,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -764,9 +764,11 @@ struct Views {
     live: Option<&'static LivePages>,
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    /// The entry of each view. Looked up under the table's lock at every write of such a view
+    /// and at its release, and never walked: the order of its views is nothing's concern.
+    index: crate::host::FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: crate::host::FastMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
@@ -783,8 +785,8 @@ const fn ownerless_cap() -> usize {
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     live: Some(&LIVE_VIEWS),
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: crate::host::FastMap::with_hasher(crate::host::FastHash::new()),
+    by_resource: crate::host::FastMap::with_hasher(crate::host::FastHash::new()),
     free: Vec::new(),
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
@@ -1282,7 +1284,7 @@ fn words_for_placed_normalized(view: &View) -> [u32; 2] {
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes, and the pages of their index); then the entries that are constant
+/// free places; the shapes, and the pages of their index); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -3525,6 +3527,31 @@ mod placed_view_tests {
         assert_eq!(views.pool_view_keys(300), [new]);
         assert_ne!(old, new);
         assert!(views.pool_view_keys(counter).is_empty());
+    }
+
+    #[test]
+    fn views_that_differ_in_one_word_keep_their_own_entries() {
+        let mut views = empty_views();
+        let mut all = Vec::new();
+        for resource in (0x1_0000..0x1_4000).step_by(256) {
+            all.push(View::Shader(resource, None));
+            all.push(View::Unordered(resource, 0, None));
+            all.push(View::Unordered(0, resource, None));
+            for word in 0..10 {
+                let mut desc = [0; 10];
+                desc[word] = 1;
+                all.push(View::Shader(resource, Some(desc)));
+                all.push(View::Unordered(resource, 0, Some(desc)));
+            }
+        }
+        let first: Vec<_> = all.iter().map(|view| views.entry(view.clone())).collect();
+        assert_eq!(views.list.len(), all.len());
+        assert_eq!(views.index.len(), all.len());
+        for (view, words) in all.iter().zip(&first) {
+            assert_eq!(views.entry(view.clone()), *words);
+            assert_eq!(views.list[words[0] as usize].0, *view);
+        }
+        assert_eq!(views.pool_view_keys(0x1_0000).len(), 22);
     }
 
     #[test]
