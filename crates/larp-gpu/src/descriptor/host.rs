@@ -5790,6 +5790,143 @@ pub(super) fn null_for(view: &View, at: StagedTarget<'_>) {
     at.publish(shape);
 }
 
+/// The null views of a buffer, a shader view's and an unordered one's, each with the shape a
+/// slot that holds it is noted with. Made once, in a heap only the CPU reads, to be copied.
+struct NullBuffers {
+    _heap: ID3D12DescriptorHeap,
+    views: [(D3D12_CPU_DESCRIPTOR_HANDLE, u8); 2],
+}
+// SAFETY: D3D12 objects are free-threaded, and the two descriptors are only read once made.
+unsafe impl Send for NullBuffers {}
+// SAFETY: as above.
+unsafe impl Sync for NullBuffers {}
+
+fn null_buffers(host: &crate::host::Host) -> Option<&'static NullBuffers> {
+    static MADE: std::sync::OnceLock<Option<NullBuffers>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: a plain creation on the host device.
+        let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+        // SAFETY: plain queries of the live heap and device.
+        let (start, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        // Made as a slot of such a view is made null on its own ([`null_for`]).
+        let mut buffer = [0; 14];
+        buffer[0] = 1;
+        let views = [false, true].map(|unordered| {
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + usize::from(unordered) * step };
+            (at, write_null(&View::Placed(unordered, buffer, [0; 16]), at, |_| true))
+        });
+        Some(NullBuffers { _heap: heap, views })
+    })
+    .as_ref()
+}
+
+/// [`null_for`] of many slots at once, for the views of placed buffers a frame's set had
+/// (`super::stage`): each is one of two descriptors ([`NullBuffers`]), so the slots are copied
+/// to together, where each had a view made and then copied on its own. The slots are the
+/// caller's alone until it gives them back.
+pub(super) fn null_placed_buffers<'a>(slots: impl Iterator<Item = (&'a View, StagedTarget<'a>)>) {
+    let made = host().and_then(|host| Some((host, null_buffers(host)?)));
+    let Some((host, nulls)) = made else {
+        slots.for_each(|(view, at)| null_for(view, at));
+        return;
+    };
+    let copies = slots.filter_map(|(view, at)| {
+        let unordered = match view {
+            View::Placed(unordered, resource, _) if resource[0] == 1 => *unordered,
+            // (A set has no other view.)
+            _ => {
+                null_for(view, at);
+                return None;
+            }
+        };
+        let (from, shape) = nulls.views[usize::from(unordered)];
+        let shadow = at.shadow.at(at.index);
+        crate::shows::wrote(shadow, None, "null");
+        write_slot_shape(at.shifts, at.index, shape);
+        Some([from, shadow, at.visible])
+    });
+    copy_together(copies, |to, from| {
+        let one = [1u32; NULLS_TOGETHER];
+        // SAFETY: as many live sources, in a heap only the CPU reads, as live
+        // slots of the caller's, each named once; every range is of one.
+        unsafe {
+            host.device.CopyDescriptors(
+                to.len() as u32,
+                to.as_ptr(),
+                Some(one.as_ptr()),
+                from.len() as u32,
+                from.as_ptr(),
+                Some(one.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    });
+}
+
+/// The most copies [`copy_together`] hands on in one call.
+const NULLS_TOGETHER: usize = 64;
+
+/// Hands `copies` (each a source and the two slots it goes to: one of a CPU-only heap, one of
+/// the heap the card reads) to `copy` as destinations and their sources, many to a call and
+/// never the two heaps in one.
+fn copy_together(
+    copies: impl Iterator<Item = [D3D12_CPU_DESCRIPTOR_HANDLE; 3]>,
+    mut copy: impl FnMut(&[D3D12_CPU_DESCRIPTOR_HANDLE], &[D3D12_CPU_DESCRIPTOR_HANDLE]),
+) {
+    let mut gathered = [[D3D12_CPU_DESCRIPTOR_HANDLE::default(); NULLS_TOGETHER]; 3];
+    let mut n = 0;
+    let mut hand_on = |[from, shadow, visible]: &[[D3D12_CPU_DESCRIPTOR_HANDLE; NULLS_TOGETHER]; 3], n: usize| {
+        if n > 0 {
+            copy(&shadow[..n], &from[..n]);
+            copy(&visible[..n], &from[..n]);
+        }
+    };
+    for one in copies {
+        for (all, at) in gathered.iter_mut().zip(one) {
+            all[n] = at;
+        }
+        n += 1;
+        if n == NULLS_TOGETHER {
+            hand_on(&gathered, n);
+            n = 0;
+        }
+    }
+    hand_on(&gathered, n);
+}
+
+#[cfg(test)]
+#[test]
+fn null_copies_go_together_and_never_mix_the_two_heaps() {
+    let at = |ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+    for count in [0, 1, NULLS_TOGETHER, 2 * NULLS_TOGETHER + 3] {
+        let mut copied = Vec::new();
+        let mut calls = 0;
+        copy_together((0..count).map(|i| [at(i % 2), at(1000 + i), at(5000 + i)]), |to, from| {
+            assert_eq!(to.len(), from.len());
+            assert!((1..=NULLS_TOGETHER).contains(&to.len()));
+            assert!(to.iter().all(|t| (t.ptr < 5000) == (to[0].ptr < 5000)));
+            copied.extend(to.iter().zip(from).map(|(t, f)| (t.ptr, f.ptr)));
+            calls += 1;
+        });
+        assert_eq!(calls, 2 * count.div_ceil(NULLS_TOGETHER));
+        copied.sort_unstable();
+        let expected: Vec<_> =
+            [1000, 5000].into_iter().flat_map(|base| (0..count).map(move |i| (base + i, i % 2))).collect();
+        assert_eq!(copied, expected);
+    }
+}
+
 /// [`null_for`] for a slot whose title object may already have been freed:
 /// the host resource the slot still holds says whether its view is a buffer.
 pub(super) fn null_for_retired(view: &View, at: StagedTarget<'_>, resource: &ID3D12Resource) {

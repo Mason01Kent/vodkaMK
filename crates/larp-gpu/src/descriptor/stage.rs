@@ -580,9 +580,9 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            // Per-frame views describe placed memory inline. Their title object is never needed.
+            super::host::null_placed_buffers(framed.iter().map(|f| (&f.view, target(heap, f.slot))));
             for f in &framed {
-                // Per-frame views describe placed memory inline. Their title object is never needed.
-                super::host::null_for(&f.view, target(heap, f.slot));
                 super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
                 heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
