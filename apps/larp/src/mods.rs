@@ -14,7 +14,7 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
@@ -31,6 +31,8 @@ enum ModEvent {
     /// here as well, it would run twice, or fail with error 126 when it sorts
     /// before the host DLL it imports.
     LeftToHost { asi: PathBuf, host: PathBuf },
+    /// Not loaded: the file `kept`, in an earlier folder, has the same name.
+    Duplicate { skipped: PathBuf, kept: PathBuf },
 }
 
 #[cfg(windows)]
@@ -57,6 +59,96 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
+/// What a `LoadLibraryW` error means for someone who installed the mod. Empty for a code whose
+/// number says as much as we could.
+fn meaning(code: u32) -> &'static str {
+    match code {
+        5 => "Windows denied access to the file",
+        126 => "a DLL it needs was not found",
+        127 => "a DLL it needs is another version, without a function it uses",
+        193 => "the file is damaged or is not a 64-bit Windows DLL",
+        225 | 226 => "the antivirus blocked it",
+        1114 => "the mod's own start-up code failed",
+        1260 | 4551 => "a Windows security policy blocked it",
+        1455 => "Windows is out of memory, or its page file is too small",
+        _ => "",
+    }
+}
+
+/// The DLLs `mod_file` names that `there` does not find. Error 126 does not say which DLL is
+/// missing. Empty if the file cannot be read as a DLL, or if the missing one is a DLL's of a
+/// DLL's. Windows' API sets are left out: they are names, not files.
+fn missing_dlls(mod_file: &Path, there: impl Fn(&str) -> bool) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(mod_file) else { return Vec::new() };
+    let Ok(image) = larp_pe::ImageInfo::parse(&bytes) else { return Vec::new() };
+    let set = |dll: &str| ["api-ms-", "ext-ms-"].iter().any(|p| dll.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)));
+    image.imports.into_iter().map(|m| m.dll).filter(|dll| !set(dll) && !there(dll)).collect()
+}
+
+/// Whether Windows finds `dll` for a mod loaded by its path: loaded already, or in one of the
+/// folders it looks in. The mod's own folder is not one of them.
+#[cfg(windows)]
+fn windows_finds(dll: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(dll).encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated UTF-16 name; the handle is only compared with null.
+    if !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null() {
+        return true;
+    }
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from);
+    beside
+        .into_iter()
+        .chain(system.iter().flat_map(|root| [root.join("System32"), root.clone()]))
+        .chain(std::env::current_dir().ok())
+        .chain(std::env::var_os("PATH").iter().flat_map(std::env::split_paths))
+        .any(|dir| dir.join(dll).is_file())
+}
+
+#[cfg(not(windows))]
+fn windows_finds(_dll: &str) -> bool {
+    true
+}
+
+/// Why `mod_file` did not load, in words, with the DLLs to look for. One that lies beside the
+/// mod is told where it belongs.
+fn failure(mod_file: &Path, code: u32, there: impl Fn(&str) -> bool) -> String {
+    let mut text = match meaning(code) {
+        "" => format!("Windows error {code}"),
+        words => format!("{words} (Windows error {code})"),
+    };
+    if code == 126 {
+        for dll in missing_dlls(mod_file, there) {
+            let beside = mod_file.with_file_name(&dll).is_file();
+            text.push_str(&format!("; missing: {dll}"));
+            if beside {
+                text.push_str(", which is beside the mod but has to be beside vodka.exe");
+            }
+        }
+    }
+    text
+}
+
+/// The `.dll` and `.asi` files in `dir`.
+fn folder_mods(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(dir)?;
+    Ok(entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+        .collect())
+}
+
+/// Whether a mods folder that could not be read is worth a warning. There being no `mods` folder
+/// beside the runner is usual. The one `LARP_MODS_DIR` names (`named`) was asked for.
+fn folder_matters(named: bool, error: std::io::ErrorKind) -> bool {
+    named || error != std::io::ErrorKind::NotFound
+}
+
 fn has_ext(path: &Path, ext: &str) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
@@ -73,7 +165,7 @@ fn file_stem(path: &Path) -> String {
 /// after it, as without a host.
 fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
         match load(&path) {
             Ok(()) => {
@@ -90,15 +182,17 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
         files.sort();
         let host = files
             .iter()
-            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
+            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains_key(&n)))
             .cloned();
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
             let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
+            if let Some(kept) = seen.get(&name) {
+                event(ModEvent::Duplicate { skipped: path, kept: kept.clone() });
                 continue;
             }
+            seen.insert(name, path.clone());
             if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {
@@ -227,17 +321,18 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    let folders: Vec<Vec<PathBuf>> = mod_dirs()
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
-                .collect()
-        })
-        .collect();
+    let named = std::env::var_os("LARP_MODS_DIR").map(PathBuf::from);
+    let mut folders: Vec<Vec<PathBuf>> = Vec::new();
+    for dir in mod_dirs() {
+        match folder_mods(&dir) {
+            Ok(mods) => folders.push(mods),
+            Err(error) if folder_matters(named.as_ref() == Some(&dir), error.kind()) => {
+                tracing::warn!(folder = %dir.display(), %error, "mods folder not read");
+                eprintln!("Mods folder {} was not read ({error}): none of its mods are loaded.", dir.display());
+            }
+            Err(_) => {}
+        }
+    }
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
@@ -246,8 +341,9 @@ pub fn load_mods() {
         }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);
-            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            let why = failure(&dll, code, windows_finds);
+            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, %why, "mod failed to load");
+            eprintln!("Mod {name} did not load: {why}. Running without it.");
         }
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);
@@ -255,12 +351,17 @@ pub fn load_mods() {
             tracing::info!(mod_name = %name, path = %asi.display(), host = %host.display(), "mod left to its plugin host");
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
+        ModEvent::Duplicate { skipped, kept } => {
+            let name = file_stem(&skipped);
+            tracing::warn!(mod_name = %name, path = %skipped.display(), kept = %kept.display(), "mod skipped: another has its name");
+            eprintln!("Mod {name}: {} is not loaded, because {} has the same name.", skipped.display(), kept.display());
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders, mod_dirs_from};
+    use super::{ModEvent, failure, folder_matters, folder_mods, load_folders, missing_dlls, mod_dirs_from};
     use std::path::PathBuf;
 
     #[test]
@@ -315,9 +416,55 @@ mod tests {
             vec![
                 ModEvent::Loaded("a/menu.dll".into()),
                 ModEvent::Loaded("a/trainer.asi".into()),
+                ModEvent::Duplicate { skipped: "b/MENU.dll".into(), kept: "a/menu.dll".into() },
                 ModEvent::Loaded("b/other.dll".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_failure_is_told_in_words_and_keeps_its_number() {
+        let file = std::path::Path::new("no such folder/menu.dll");
+        assert_eq!(failure(file, 193, |_| true), "the file is damaged or is not a 64-bit Windows DLL (Windows error 193)");
+        assert_eq!(failure(file, 126, |_| false), "a DLL it needs was not found (Windows error 126)");
+        assert_eq!(failure(file, 9999, |_| true), "Windows error 9999");
+    }
+
+    /// This test's own program: a PE file with imports, on every Windows machine that runs it.
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_dll_is_named_and_told_where_it_belongs() {
+        let program = std::env::current_exe().unwrap();
+        let all = missing_dlls(&program, |_| false);
+        assert!(all.iter().any(|dll| dll.eq_ignore_ascii_case("kernel32.dll")), "{all:?}");
+        assert!(!all.iter().any(|dll| dll.to_ascii_lowercase().starts_with("api-ms-")), "{all:?}");
+        assert!(missing_dlls(&program, |_| true).is_empty());
+        assert!(missing_dlls(&program, super::windows_finds).is_empty(), "it runs, so all of them are found");
+
+        let dir = std::env::temp_dir().join(format!("larp-mods-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let menu = dir.join("menu.dll");
+        std::fs::copy(&program, &menu).unwrap();
+        let kernel = |dll: &str| !dll.eq_ignore_ascii_case("kernel32.dll");
+        let apart = failure(&menu, 126, kernel);
+        std::fs::write(dir.join("kernel32.dll"), b"").unwrap();
+        let beside = failure(&menu, 126, kernel);
+        let listed = folder_mods(&dir).unwrap().len();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(apart.to_ascii_lowercase().ends_with("; missing: kernel32.dll"), "{apart}");
+        assert!(beside.ends_with("which is beside the mod but has to be beside vodka.exe"), "{beside}");
+        assert_eq!(listed, 2);
+        // Another error does not ask for DLLs.
+        assert!(!failure(&program, 1114, |_| false).contains("missing"));
+    }
+
+    #[test]
+    fn a_folder_asked_for_by_name_is_missed_and_the_usual_one_is_not() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        assert_eq!(folder_mods(std::path::Path::new("no such folder")).unwrap_err().kind(), NotFound);
+        assert!(!folder_matters(false, NotFound));
+        assert!(folder_matters(true, NotFound));
+        assert!(folder_matters(false, PermissionDenied));
     }
 
     #[test]
