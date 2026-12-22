@@ -15249,11 +15249,24 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: smallvec::SmallVec<[Declared; 4]> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // Nothing to send up, to copy or to compare: no look at the flights
+        // in the air. The refreshes of this submission are done and have
+        // marked their ranges. It takes its number all the same: the relay
+        // tells by the count which flights a fetch ran behind
+        // (`CardInflight::brought`).
+        if declared.is_empty() && copies.is_empty() && !crate::shadow::card_sweep_pending() {
+            if late() {
+                let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                let number = *order + 1;
+                publish_card_send(&mut order, number);
+            }
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self.flights(crate::queues::COMPUTE, 0, card_flights).flatten();
+        let air = self.flights_after_waited(crate::queues::COMPUTE, card_flights).flatten();
         // Reserve under the submission lock. Standalone sends publish
         // under this guard, deferred sends under the guard in send_groups.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -16530,11 +16543,29 @@ impl Host {
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+        self.flights_inner(of, floor, false, f)
+    }
+
+    /// [`Host::flights`] without those the other queue was told to wait for
+    /// already, for a reader that passes them over: what they touch is not
+    /// worked out ([`FlightTouch::Pending`]), and with no other flight the
+    /// line's lock is not taken.
+    fn flights_after_waited<R>(&self, of: usize, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+        self.flights_inner(of, 0, true, f)
+    }
+
+    fn flights_inner<R>(
+        &self,
+        of: usize,
+        floor: u64,
+        after_waited: bool,
+        f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R,
+    ) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
-        let floor = floor.max(done);
+        let floor = floor.max(done).max(if after_waited { waited } else { 0 });
         if latest <= floor {
             return None;
         }
@@ -16571,7 +16602,7 @@ impl Host {
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+        let decided = self.flights_after_waited(crate::queues::COMPUTE, |flights, waited| {
             let live = |fence| fence > waited;
             let latest = flights.iter().rev().find(|f| live(f.0))?.0;
             Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
@@ -26498,6 +26529,12 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(card_flights(&flights, 0), Some((4, None)));
         assert_eq!(card_flights(&flights, 1), Some((4, Some([10, 20].into_iter().collect()))));
         assert_eq!(card_flights(&flights, 2), Some((4, Some([20].into_iter().collect()))));
+        // Flights the queue waited for may be left out before, as
+        // `Host::flights_after_waited` does.
+        for waited in 0..5 {
+            let ahead: Vec<_> = flights.iter().copied().filter(|f| f.0 > waited).collect();
+            assert_eq!(card_flights(&ahead, waited), card_flights(&flights, waited));
+        }
     }
 
     #[test]

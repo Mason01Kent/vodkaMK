@@ -597,11 +597,22 @@ fn mark_card_dirty(
 }
 
 /// Whether a [`card_dirty`] sweep may find anything: a range marked, or
-/// sent ranges not yet merged. `any_dirty` is cleared before the sweep: a
-/// range marked after this is either taken by the sweep or sets the hint
-/// again for the next one.
+/// sent ranges not yet merged. Changes nothing.
+fn card_sweep_waits(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
+    any_dirty.load(Ordering::Acquire) || active_sent.load(Ordering::Acquire) != 0
+}
+
+/// [`card_sweep_waits`] of the copies in the card's memory, asked before
+/// the locks a sweep and its sends take (`Host::card_before`).
+pub(crate) fn card_sweep_pending() -> bool {
+    card_sweep_waits(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT)
+}
+
+/// [`card_sweep_waits`], for the sweep itself. `any_dirty` is cleared
+/// before the sweep: a range marked after this is either taken by the sweep
+/// or sets the hint again for the next one.
 fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
-    if !any_dirty.load(Ordering::Acquire) && active_sent.load(Ordering::Acquire) == 0 {
+    if !card_sweep_waits(any_dirty, active_sent) {
         return false;
     }
     any_dirty.swap(false, Ordering::AcqRel);
@@ -8540,6 +8551,19 @@ mod card_dirty_tests {
         assert!(sent.lock().unwrap().is_empty());
         assert!(!has_sent.load(Ordering::Acquire));
         assert_eq!(active_sent.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn asking_for_a_sweep_leaves_its_hint_for_the_sweep() {
+        for (dirty, sent) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
+            let (any_dirty, active_sent) = (AtomicBool::new(dirty), AtomicUsize::new(sent));
+            let waits = dirty || sent != 0;
+            assert_eq!(card_sweep_waits(&any_dirty, &active_sent), waits);
+            assert_eq!(any_dirty.load(Ordering::Acquire), dirty);
+            assert_eq!(card_sweep_due(&any_dirty, &active_sent), waits);
+            assert!(!any_dirty.load(Ordering::Acquire));
+            assert_eq!(active_sent.load(Ordering::Acquire), sent);
+        }
     }
 
     /// Writers on several threads mark disjoint ranges of several cards
