@@ -2355,10 +2355,13 @@ fn wake_workers(wake_count: usize) {
     wake_on(&WORK, wake_count);
 }
 
+/// Wakes `wake_count` sleeping workers and leaves the others asleep: with all
+/// of them told, each one without an entry took a processor and [`READY`]'s
+/// lock only to sleep again, just as a submission wants both. Enough are up:
+/// each call wakes one if any sleeps, and a worker already on its way looks at
+/// the queue by itself before it sleeps.
 fn wake_on(work: &Condvar, wake_count: usize) {
-    if wake_count > 1 {
-        work.notify_all();
-    } else if wake_count == 1 {
+    for _ in 0..wake_count {
         work.notify_one();
     }
 }
@@ -6371,6 +6374,52 @@ mod scheduler_tests {
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn a_wake_reaches_as_many_sleepers_as_asked_for_and_not_all_of_them() {
+        const SLEEPERS: usize = 4;
+        let work = Condvar::new();
+        // Asleep, awake again, and whether they are to end.
+        let state = Mutex::new((0usize, 0usize, false));
+        let settled = |want: &dyn Fn(&(usize, usize, bool)) -> bool| within_bound(|| want(&held(&state)));
+        std::thread::scope(|scope| {
+            for _ in 0..SLEEPERS {
+                scope.spawn(|| {
+                    let mut now = held(&state);
+                    while !now.2 {
+                        now.0 += 1;
+                        now = work.wait(now).unwrap_or_else(|e| e.into_inner());
+                        now.0 -= 1;
+                        now.1 += 1;
+                    }
+                });
+            }
+            let mut failed = None;
+            for asked in 1..SLEEPERS {
+                // A condition variable may wake more by itself, so exactly as
+                // many as asked for has to be seen once, not every time.
+                let exact = (0..20).any(|_| {
+                    if !settled(&|now| now.0 == SLEEPERS) {
+                        return false;
+                    }
+                    held(&state).1 = 0;
+                    wake_on(&work, asked);
+                    if !settled(&|now| now.1 >= asked) {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    held(&state).1 == asked
+                });
+                if !exact {
+                    failed = Some(asked);
+                    break;
+                }
+            }
+            held(&state).2 = true;
+            work.notify_all();
+            assert_eq!(failed, None, "too few or all of them woke");
+        });
     }
 
     #[test]
