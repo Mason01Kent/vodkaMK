@@ -5132,6 +5132,8 @@ pub(crate) struct HostList {
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
     card_fills: Mutex<Vec<CardFill>>,
+    /// Fed snapshots recorded at the close ([`HostList::record_snapshots_early`]).
+    ready_snapshots: Mutex<Option<ReadySnapshots>>,
     /// With [`copy_late`]: the ranges of host copies this submission's
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
@@ -6730,9 +6732,57 @@ struct FedSnapshot {
     pad_len: u32,
 }
 
+/// `LARP_SNAPSHOT_WIPE=0` pads each fed snapshot on its own, as before.
+fn snapshot_wipe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SNAPSHOT_WIPE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Fewer padded snapshots than this in a batch keep their own zero copies:
+/// a wipe costs at least one copy and a barrier.
+const SNAPSHOT_WIPE_LEAST: usize = 4;
+
+/// The byte range of each slab that `copies` fill, tails included. Slots are
+/// handed out in order, so it holds this batch's slots and nothing older.
+fn snapshot_spans(copies: &[FedSnapshot]) -> smallvec::SmallVec<[(u32, u64, u64); 4]> {
+    let mut spans = smallvec::SmallVec::<[(u32, u64, u64); 4]>::new();
+    for copy in copies {
+        let from = u64::from(copy.dst_offset);
+        let to = from + u64::from(copy.copy_len) + u64::from(copy.pad_len);
+        match spans.iter_mut().rev().find(|s| s.0 == copy.slab_idx) {
+            Some(span) => {
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
+            }
+            None => spans.push((copy.slab_idx, from, to)),
+        }
+    }
+    spans
+}
+
 impl FedSnapshots {
     fn record(&self, list: &ID3D12GraphicsCommandList7) {
+        // Nearly every snapshot has a zero tail, thousands a frame. Zero each
+        // slab's span once and order the payloads behind it, instead of one
+        // more copy a tail. The bytes the slots end up with are the same.
+        let wipe = snapshot_wipe_on()
+            && self.copies.iter().filter(|c| c.pad_len != 0).nth(SNAPSHOT_WIPE_LEAST - 1).is_some();
         crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
+            if wipe {
+                let zeros = self.zeros.expect("validated zero source");
+                let spans = snapshot_spans(&self.copies);
+                for &(slab, from, to) in &spans {
+                    let mut at = from;
+                    while at < to {
+                        let len = (to - at).min(ZEROS_COPY_LEN);
+                        // SAFETY: the span lies in the slab, and the static
+                        // zero source holds `ZEROS_COPY_LEN` bytes.
+                        unsafe { list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros, 0, len) };
+                        at += len;
+                    }
+                }
+                crate::barriers::copies_again(list, spans.iter().map(|s| &self.destinations[s.0 as usize]));
+            }
             for copy in &self.copies {
                 let dst = &self.destinations[copy.slab_idx as usize];
                 let at = u64::from(copy.dst_offset);
@@ -6745,13 +6795,49 @@ impl FedSnapshots {
                         let src = &self.sources[copy.src_idx as usize].buffer;
                         list.CopyBufferRegion(dst, at, src, copy.src_offset, len);
                     }
-                    if copy.pad_len != 0 {
+                    if copy.pad_len != 0 && !wipe {
                         let zeros = self.zeros.expect("validated zero source");
                         list.CopyBufferRegion(dst, at + len, zeros, 0, u64::from(copy.pad_len));
                     }
                 }
             }
         });
+    }
+}
+
+/// `LARP_SNAPSHOT_EARLY=0` records fed snapshots at submission, as before.
+fn snapshot_early_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SNAPSHOT_EARLY").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A list's fed snapshots recorded in a small closed list of their own, by
+/// the thread that closed the list. Its submission sends it right ahead.
+struct ReadySnapshots {
+    compute: bool,
+    small: Option<Small>,
+    /// What the copies read, for the submission's [`PreludeNotes`].
+    ranges: Vec<(usize, usize, usize)>,
+}
+
+impl ReadySnapshots {
+    fn send(mut self, number: u64, lists: &mut Vec<Option<ID3D12CommandList>>) {
+        if let Some(small) = self.small.take() {
+            match small.1.cast() {
+                Ok(list) => lists.push(Some(list)),
+                Err(e) => fail_hr(e.code(), format_args!("no command list interface for fed snapshots ({e})")),
+            }
+            keep_small_for(self.compute, number, small, Vec::new());
+        }
+    }
+}
+
+impl Drop for ReadySnapshots {
+    /// Never sent (its list was reset or dropped): free for the next at once.
+    fn drop(&mut self) {
+        if let Some(small) = self.small.take() {
+            keep_small_for(self.compute, 0, small, Vec::new());
+        }
     }
 }
 
@@ -6803,11 +6889,13 @@ impl Recording {
 /// A shared 64 KiB zero-filled upload buffer used by `HostList::card_srv_padded`
 /// to zero-pad truncated promoted constant-offset root SRVs without touching
 /// `shadow.rs`.
+const ZEROS_COPY_LEN: u64 = 0x1_0000;
+
 fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
     static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
     ZEROS
         .get_or_init(|| {
-            const LEN: u64 = 0x1_0000;
+            const LEN: u64 = ZEROS_COPY_LEN;
             let (buffer, data) = host.upload_buffer(Pool::Bind, LEN)?;
             name(&buffer, || "promoted root SRV zero-pad source".into());
             // SAFETY: upload buffer mapped for `LEN` bytes, zero-initialized once.
@@ -13423,6 +13511,7 @@ impl Host {
                 rt_write_epoch: AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 card_fills: Mutex::default(),
+                ready_snapshots: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
@@ -17263,8 +17352,9 @@ impl Host {
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             // Flush the batch here even if its draw was culled. A folded
             // barrier-only list must not carry it into the next group.
+            let ready = list.take_ready_snapshots(&mut noted);
             let snapshots = list.take_fed_snapshots(&mut noted);
-            let has_snapshots = snapshots.is_some();
+            let has_snapshots = ready.is_some() || snapshots.is_some();
             if let Some(batch) = snapshots {
                 prelude.push(PreludeWork::FedSnapshots(batch));
             }
@@ -17294,7 +17384,12 @@ impl Host {
                 if let Some(title) = tail {
                     title.close_parked_async();
                 }
-                standalone
+                if let Some(ready) = ready {
+                    ready.send(this_submission, &mut lists);
+                    true
+                } else {
+                    standalone
+                }
             } else {
                 false
             };
@@ -18232,6 +18327,7 @@ impl HostList {
         self.prepare_close();
         self.close_native();
         *self.close_state() = closing::State::Closed;
+        self.record_snapshots_early();
     }
 
     /// Close on the recording worker by default. LARP_DEFER_CLOSE=1 keeps a
@@ -18243,6 +18339,7 @@ impl HostList {
             || self.close_native(),
         );
         *self.close_state() = state;
+        self.record_snapshots_early();
     }
 
     /// [`HostList::close_title`] of a title recording that was translated
@@ -18639,6 +18736,8 @@ impl HostList {
         }
         if dirty & DIRTY_CARD_FILLS != 0 {
             clear_card_holds(&self.card_fills);
+            // Recorded at the close, but the list was never sent.
+            drop(self.ready_snapshots.lock().unwrap_or_else(|e| e.into_inner()).take());
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -19230,6 +19329,52 @@ impl HostList {
     /// Drain once. Repeated submissions keep the captured bytes in the
     /// same private slabs and no longer read these sources in the prelude.
     fn take_fed_snapshots(&self, noted: &mut PreludeNotes) -> Option<FedSnapshots> {
+        self.drain_fed_snapshots(&mut noted.snapshots)
+    }
+
+    /// The snapshots the closing thread recorded, once.
+    fn take_ready_snapshots(&self, noted: &mut PreludeNotes) -> Option<ReadySnapshots> {
+        if !self.has_dirty(DIRTY_CARD_FILLS) {
+            return None;
+        }
+        let mut ready = self.ready_snapshots.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        noted.snapshots.append(&mut ready.ranges);
+        Some(ready)
+    }
+
+    /// On the thread that closed the list: records its fed snapshots now, so
+    /// the submission only has to send them. What they copy is read when the
+    /// card runs them, at the same place on the queue as before. A carrier
+    /// can go on in the list after its close, so with carriers they stay for
+    /// the submission.
+    fn record_snapshots_early(&self) {
+        if !self.has_dirty(DIRTY_CARD_FILLS) || carriers_on() || !snapshot_early_on() {
+            return;
+        }
+        let mut slot = self.ready_snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() || self.record.session().prelude_constants(|c| c.pending.copies.is_empty()) {
+            return;
+        }
+        // Without a list they stay pending and go at the submission.
+        let Some(small) = host().and_then(|h| h.small_list_for(self.compute)) else { return };
+        let mut ranges = Vec::new();
+        let Some(batch) = self.drain_fed_snapshots(&mut ranges) else {
+            // SAFETY: this thread owns the open list and its allocator lease.
+            let _ = unsafe { small.1.Close() };
+            keep_small_for(self.compute, 0, small, Vec::new());
+            return;
+        };
+        let list7 = small.1.cast().unwrap_or_else(|e| fail_hr(e.code(), format_args!("no host barrier interface ({e})")));
+        batch.record(&list7);
+        // SAFETY: this thread owns the open list and its allocator lease.
+        if let Err(e) = unsafe { small.1.Close() } {
+            fail_hr(e.code(), format_args!("a list of fed snapshots did not close ({e})"));
+        }
+        small.0.closed();
+        *slot = Some(ReadySnapshots { compute: self.compute, small: Some(small), ranges });
+    }
+
+    fn drain_fed_snapshots(&self, ranges: &mut Vec<(usize, usize, usize)>) -> Option<FedSnapshots> {
         if !self.has_dirty(DIRTY_CARD_FILLS) {
             return None;
         }
@@ -19249,7 +19394,7 @@ impl HostList {
         for (shadow, address, len, _) in slots.into_keys() {
             if len != 0 {
                 let from = address as usize;
-                noted.snapshots.push((shadow, from, from.saturating_add(len as usize)));
+                ranges.push((shadow, from, from.saturating_add(len as usize)));
             }
         }
         Some(batch)
@@ -27137,14 +27282,18 @@ mod fed_prelude_tests {
         // one device. Never install a test adapter in the shared test process.
         const CHILD: &str = "LARP_TEST_FED_PRELUDE";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "host::fed_prelude_tests::warp_fed_prelude", "--nocapture"])
-                .env(CHILD, "1")
-                .env("LARP_ASYNC_COMPUTE", "1")
-                .env_remove("LARP_ONE_QUEUE")
-                .status()
-                .unwrap();
-            assert!(status.success(), "{status}");
+            for early in ["1", "0"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "host::fed_prelude_tests::warp_fed_prelude", "--nocapture"])
+                    .env(CHILD, "1")
+                    .env("LARP_SNAPSHOT_EARLY", early)
+                    .env("LARP_ASYNC_COMPUTE", "1")
+                    .env_remove("LARP_ONE_QUEUE")
+                    .env_remove("LARP_CARRIERS")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "early={early}: {status}");
+            }
             return;
         }
         let device = match create(HostUse::ShaderPreparation, warp) {
@@ -27160,8 +27309,11 @@ mod fed_prelude_tests {
         check_epochs(host, &shadow);
         check_barrier_scaling(host, &shadow);
         check_queue_order(host, &shadow);
-        check_replay(host, &shadow, false);
-        check_replay(host, &shadow, true);
+        check_unsent(host, &shadow);
+        for wipe in [false, true] {
+            check_replay(host, &shadow, false, wipe);
+            check_replay(host, &shadow, true, wipe);
+        }
 
         // Last because this installs the process-wide fed heap.
         let list = host.new_list().unwrap();
@@ -27222,6 +27374,17 @@ mod fed_prelude_tests {
         assert!(list.take_fed_snapshots(&mut noted).is_none() && noted.snapshots.is_empty());
         list.close();
         list.release();
+    }
+
+    #[test]
+    fn a_wipe_covers_each_slabs_new_slots_and_no_older_ones() {
+        let slot = |slab_idx, dst_offset, copy_len, pad_len| FedSnapshot {
+            src_offset: 0, slab_idx, dst_offset, src_idx: 0, copy_len, pad_len,
+        };
+        // Slots before 512 of the first slab belong to an earlier batch.
+        let copies = [slot(0, 512, 13, 243), slot(0, 768, 256, 0), slot(1, 0, 0, 512), slot(1, 512, 300, 212)];
+        assert_eq!(snapshot_spans(&copies).as_slice(), [(0, 512, 1024), (1, 0, 1024)]);
+        assert!(snapshot_spans(&[]).is_empty());
     }
 
     fn check_epochs(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
@@ -27286,15 +27449,48 @@ mod fed_prelude_tests {
         list.close();
     }
 
+    /// A list that is closed and never sent gives its small list back, and a
+    /// snapshot taken after the close still goes at the submission.
+    fn check_unsent(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
+        let free = || SMALL_LISTS.lock().unwrap().iter().filter(|(n, ..)| *n == 0).count();
+        for release in [true, false] {
+            let list = host.new_list().unwrap();
+            list.prelude_card_snapshot(shadow, 0x10003, 13, 256).unwrap();
+            list.close();
+            assert_eq!(list.ready_snapshots.lock().unwrap().is_some(), snapshot_early_on());
+            list.prelude_card_snapshot(shadow, 0x10041, 17, 256).unwrap();
+            let before = free();
+            if release {
+                list.release();
+                assert!(list.ready_snapshots.lock().unwrap().is_none());
+            } else {
+                let mut noted = PreludeNotes::default();
+                let ready = list.take_ready_snapshots(&mut noted);
+                let batch = list.take_fed_snapshots(&mut noted).unwrap();
+                assert_eq!(batch.copies.len(), if ready.is_some() { 1 } else { 2 });
+                assert_eq!(noted.snapshots.len(), 2);
+                assert!(list.take_ready_snapshots(&mut noted).is_none());
+                drop(ready);
+            }
+            assert_eq!(free() - before, usize::from(snapshot_early_on()));
+        }
+    }
+
     fn execute_compute_tail(host: &Host, list: &HostList) {
         let tail = host.new_list_for(true).unwrap();
         assert!(tail.compute && list.compute);
         let mut noted = PreludeNotes::default();
         let mut work = Vec::new();
+        let mut ready = Vec::new();
+        if let Some(snapshots) = list.take_ready_snapshots(&mut noted) {
+            assert!(snapshots.compute);
+            snapshots.send(u64::MAX, &mut ready);
+        }
         if let Some(batch) = list.take_fed_snapshots(&mut noted) {
             work.push(PreludeWork::FedSnapshots(batch));
         }
-        assert_eq!(work.is_empty(), list.repeat().again);
+        assert_eq!(work.is_empty() && ready.is_empty(), list.repeat().again);
+        assert_eq!(noted.snapshots.is_empty(), list.repeat().again);
         Host::record_prelude(&tail.list, &mut work, Some(&tail.list7));
         tail.close();
         // SAFETY: these closed compute lists and their resources stay live
@@ -27302,19 +27498,27 @@ mod fed_prelude_tests {
         unsafe {
             let queue = &host.queues[crate::queues::COMPUTE];
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            queue.ExecuteCommandLists(&[Some(tail.list.cast().unwrap()), Some(list.list.cast().unwrap())]);
+            ready.push(Some(tail.list.cast().unwrap()));
+            ready.push(Some(list.list.cast().unwrap()));
+            queue.ExecuteCommandLists(&ready);
             queue.Signal(&fence, 1).unwrap();
             fence.SetEventOnCompletion(1, Default::default()).unwrap();
             assert_eq!(fence.GetCompletedValue(), 1);
         }
     }
 
-    fn check_replay(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool) {
+    fn check_replay(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool, wipe: bool) {
         let (upload, data) = host.upload_buffer(Pool::Bind, 512).unwrap();
         let readback = host.read_back_buffer(Pool::Diagnostics, 512).unwrap();
         let list = host.new_list_for(compute).unwrap();
         list.prelude_card_snapshot(shadow, 0x10003, 13, 256).unwrap();
         list.prelude_card_snapshot(shadow, 0x10041, 17, 256).unwrap();
+        if wipe {
+            // Enough padded slots behind the two checked ones for a wipe.
+            for i in 0..SNAPSHOT_WIPE_LEAST as u64 {
+                list.prelude_card_snapshot(shadow, 0x10061 + i, 9, 256).unwrap();
+            }
+        }
         let slab = list.record.session().prelude_constants(|c| c.slabs[0].0.clone());
         // SAFETY: all buffers are at least 512 bytes, held across each
         // synchronous execute. Map only after the readback copy completes.
@@ -27323,6 +27527,10 @@ mod fed_prelude_tests {
             crate::barriers::sync_on(&list.list7);
             list.list.CopyBufferRegion(&readback, 0, &slab, 0, 512);
             list.close();
+            // Recorded by the close or left for the submission, never both.
+            let ready = list.ready_snapshots.lock().unwrap().is_some();
+            assert_eq!(ready, snapshot_early_on());
+            assert_eq!(list.record.session().prelude_constants(|c| c.pending.copies.is_empty()), ready);
             let payload = std::array::from_fn::<_, 512, _>(|i| (i % 251 + 1) as u8);
             for again in [false, true] {
                 let prep = host.new_list().unwrap();

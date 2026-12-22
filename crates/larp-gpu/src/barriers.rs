@@ -1520,6 +1520,23 @@ fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     unsafe { list.Barrier(&[group]) };
 }
 
+/// Orders copies into `resources` behind earlier copies into the same bytes
+/// on this list: a zero fill, then what goes over it.
+pub(crate) fn copies_again<'a>(list: &ID3D12GraphicsCommandList7, resources: impl Iterator<Item = &'a ID3D12Resource>) {
+    let barriers: smallvec::SmallVec<[Buffer; 4]> = resources
+        .map(|resource| Buffer {
+            sync: [SYNC_COPY, SYNC_COPY],
+            access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        })
+        .collect();
+    if !barriers.is_empty() {
+        record_buffers_on(list, &barriers);
+    }
+}
+
 fn card_source(compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
     let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
     // Only GPU buffer writers (UAV shaders, ClearUAV, prior copies).
