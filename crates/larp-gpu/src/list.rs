@@ -3574,8 +3574,8 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 pub use thin::{
-    background_phase_requested, enable_background_phase, enter_recording_task, set_stream_topology,
-    update_dstorage_pressure,
+    background_phase_requested, enable_background_phase, enter_recording_task, refresh_dstorage_pressure,
+    set_stream_topology, update_dstorage_pressure,
 };
 pub(crate) use thin::{DetileQueued, WorkerSlot, inline_compile, pack_owner, unpack_owner};
 

@@ -1346,6 +1346,14 @@ pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instan
     legacy_stream_shed()
 }
 
+/// Re-evaluate the age of the last published reads and current detile
+/// backlog when no waiting read changed under the DirectStorage lock.
+pub fn refresh_dstorage_pressure() {
+    if stream_enabled() {
+        stream().pressure();
+    }
+}
+
 /// A zero-sized queue entry marker. Dequeue and queue destruction both
 /// release the count. Failed or inline submissions never acquire it.
 pub(crate) struct DetileQueued {
@@ -6008,11 +6016,20 @@ mod scheduler_tests {
         let enabled = opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref());
         assert_eq!(update_dstorage_pressure(16, Some(std::time::Instant::now()), true), enabled);
         let bus = stream();
-        assert_eq!(bus.reads.load(Acquire) != 0, stream_enabled());
+        let reads = bus.reads.load(Acquire);
+        assert_eq!(reads != 0, stream_enabled());
+        // A full queue must restore the same pressure even without a new
+        // publication. The level also depends on topology and opt-ins.
+        let level = bus.state.swap(0, AcqRel);
+        refresh_dstorage_pressure();
+        assert_eq!(bus.state.load(Acquire), level);
+        assert_eq!(bus.reads.load(Acquire), reads);
         if !stream_enabled() {
             assert_eq!(stream_pressure(), Pressure::Calm);
         }
         update_dstorage_pressure(0, None, false);
+        refresh_dstorage_pressure();
+        assert_eq!(bus.reads.load(Acquire), 0);
     }
 
     #[test]
