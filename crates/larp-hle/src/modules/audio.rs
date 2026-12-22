@@ -902,8 +902,10 @@ impl Xma {
         give_buffers(&BUFFERS, voice.into_buffers());
     }
 
-    /// Moves the title's read block on, which frees output space.
-    fn advance_read(&self, index: u32, blocks: u32) {
+    /// Moves the title's read block on, which frees output space. `wake` is
+    /// called unless the voice is [`well_ahead`]: its decoder looks at every
+    /// enabled context each 2 ms without being woken.
+    fn advance_read(&self, index: u32, blocks: u32, wake: impl FnOnce(u32)) {
         let Some(context) = self.context(index) else {
             return;
         };
@@ -916,14 +918,19 @@ impl Xma {
         context.set_field(9, 0, 5, read);
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
-            if tuning().lead_ms != 0
-                && let Ok(mut voice) = slot.voice.try_lock()
-                && let Some(voice) = &mut *voice
-            {
+        }
+        // A voice the decoder holds now, or one with no lead, always wakes it.
+        let mut ahead = false;
+        if tuning().lead_ms != 0
+            && let Ok(mut voice) = slot.voice.try_lock()
+            && let Some(voice) = &mut *voice
+        {
+            if blocks > 0 {
                 while let Some(write) = fill_block(context, voice, Writer::Mixer) {
                     publish(context, write);
                 }
             }
+            ahead = well_ahead(context, voice.pcm.len());
         }
         taken.blocks += blocks as usize;
         taken.takes += 1;
@@ -931,7 +938,9 @@ impl Xma {
         #[cfg(feature = "diagnostics")]
         count::record_read(context, blocks, read);
         drop(taken);
-        wake_decoder_slot(index);
+        if !ahead {
+            wake(index);
+        }
     }
 
     /// Fills this worker's contexts one block at a time. Each context
@@ -987,6 +996,19 @@ impl Xma {
         }
         active
     }
+}
+
+/// The decoded sound a voice must still hold, its ring full, for a read
+/// command to leave the decoder asleep. Many of the decoder's 2 ms rests, so
+/// one that ends late does not matter either.
+const AHEAD_MS: usize = 30;
+
+/// Whether a context can wait for its decoder's next look: its ring is full
+/// and `queued` samples, of all channels, last [`AHEAD_MS`]. The caller holds
+/// the voice lock.
+fn well_ahead(context: Context, queued: usize) -> bool {
+    context.field(1, 31, 1) == 0
+        && queued >= context.sample_rate() as usize * AHEAD_MS / 1000 * context.channels()
 }
 
 /// Decodes ahead and writes one block when the ring has room.
@@ -1087,7 +1109,7 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
     let back = &back[..back.len().min(SAMPLES_PER_BLOCK - front.len())];
     let count = front.len() + back.len();
     // Do not wait behind a decoder on the real-time thread. advance_read
-    // always wakes the owning decoder after an opportunistic refill.
+    // wakes the owning decoder whenever a refill leaves room in the ring.
     let heap = match writer {
         Writer::Mixer => HEAP.try_read().ok()?,
         Writer::Decoder | Writer::Notification => HEAP.read().unwrap_or_else(|e| e.into_inner()),
@@ -1307,6 +1329,8 @@ fn wake_decoder_slot(index: u32) {
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                        // A read command relies on this rest and wakes nobody
+                        // while its voice is `well_ahead`.
                         // Even an enable between the scan and park leaves a
                         // token: the bit is published before the owner's unpark.
                         let rest_ms = if active == 0 { 20 } else { 2 };
@@ -1349,7 +1373,9 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
                 }
             }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0), wake_decoder_slot)
+        }
         _ => return false,
     }
     true
@@ -1653,6 +1679,66 @@ mod tests {
             worker.join().unwrap();
         });
         xma.disable(1);
+    }
+
+    #[test]
+    fn a_read_leaves_the_decoder_asleep_only_while_its_voice_is_well_ahead() {
+        let (ptr, apu) = heap_alloc(BLOCK_BYTES, 256).unwrap();
+        let mut words = [[0u32; 16]; 1];
+        words[0][7] = apu;
+        let xma = Xma::new(words.as_mut_ptr() as usize, 1);
+        let context = xma.context(0).unwrap();
+        // 48 kHz stereo and a ring of one block, full.
+        context.set_field(0, 22, 5, 1);
+        context.set_field(1, 27, 2, 3);
+        context.set_field(1, 29, 1, 1);
+        let read = |blocks| {
+            let mut woken = false;
+            xma.advance_read(0, blocks, |index| {
+                assert_eq!(index, 0);
+                woken = true;
+            });
+            woken
+        };
+        assert!(read(0), "a context that is not enabled");
+        xma.enable(0, |_| ());
+        let queue = |samples| {
+            let mut voice = lock(&xma.slots[0].voice);
+            let pcm = &mut voice.as_mut().unwrap().pcm;
+            pcm.clear();
+            pcm.resize(samples, 7);
+        };
+        // 30 ms of two channels.
+        const ENOUGH: usize = 48 * AHEAD_MS * 2;
+        queue(ENOUGH);
+        assert!(!read(0));
+        queue(ENOUGH - 1);
+        assert!(read(0), "a voice that runs low");
+        queue(ENOUGH);
+        {
+            let _decoding = lock(&xma.slots[0].voice);
+            assert!(read(0), "a voice its decoder holds");
+        }
+        // The read frees the block. It is refilled at once unless another
+        // test has the heap, and then the decoder must be woken for it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            queue(ENOUGH + SAMPLES_PER_BLOCK);
+            let woken = read(1);
+            assert_eq!(woken, context.field(1, 31, 1) != 0);
+            if !woken {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(lock(&xma.slots[0].voice).as_ref().unwrap().pcm.len(), ENOUGH);
+        // A ring that cannot be written keeps its room, however much is queued.
+        context.set_field(0, 22, 5, 2);
+        assert!(read(1), "a ring with room left");
+        assert_eq!(context.field(1, 31, 1), 1);
+        xma.disable(0);
+        heap_free(ptr);
     }
 
     #[test]
