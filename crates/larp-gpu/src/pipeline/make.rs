@@ -1268,6 +1268,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        // Not claimed, so left to the workers. Those asked for before it can
+        // be world geometry, whose draws go on without it meanwhile. This
+        // frame would stand still behind every one of them.
+        if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+            bump(p);
+        }
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
     let waited = started.elapsed();
@@ -1530,11 +1536,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).bump(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -3070,6 +3072,21 @@ impl Queue {
             }
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Puts `p` ahead of the others asked for, unless a worker has taken it.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        let is_p = |q: Option<&Arc<Pending>>| q.is_some_and(|q| Arc::ptr_eq(q, p));
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED || is_p(self.requested.front()) {
+            return;
+        }
+        if is_p(self.requested.back()) {
+            // Asked for just now: moved, not entered twice.
+            self.requested.rotate_right(1);
+        } else {
+            // The entry further back is passed over once a worker has taken this one.
+            self.requested.push_front(p.clone());
+        }
     }
 
     fn begin(&mut self, worker: usize, p: &Pending) {
@@ -4941,6 +4958,31 @@ mod tests {
         assert_eq!(queue.push(&p, REQUESTED), Some(true));
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn a_pipeline_a_draw_stands_still_for_goes_ahead_of_the_others_asked_for() {
+        let mut queue = Queue::new();
+        let asked: Vec<_> = (0..4).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        for p in &asked {
+            assert_eq!(queue.push(p, REQUESTED), Some(true));
+        }
+        // The last one asked for is moved, however often it is waited for.
+        for _ in 0..3 {
+            queue.bump(&asked[3]);
+        }
+        assert_eq!(queue.requested.len(), 4);
+        // One in between is entered again, and its old entry passed over.
+        queue.bump(&asked[1]);
+        for p in [&asked[1], &asked[3], &asked[0], &asked[2]] {
+            assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), p));
+            // A worker has it now.
+            queue.bump(p);
+        }
+        assert!(queue.pop_requested(0).is_none());
+        let unasked = Arc::new(Pending::new(Vec::new(), None));
+        queue.bump(&unasked);
+        assert!(!queue.has_jobs());
     }
 
     #[test]
