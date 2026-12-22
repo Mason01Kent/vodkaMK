@@ -668,6 +668,9 @@ pub fn load(path: PathBuf) {
     };
     let file = file::File::parse(&text);
     let opts = options(&path, &file);
+    if let Some(note) = unused_note(&unused_lines(&file)) {
+        println!("{note}");
+    }
     for o in &opts {
         ours(o.def, o.written());
         if o.def.key == "frame_rate" {
@@ -690,6 +693,87 @@ fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
     }).collect())
 }
 
+/// The option a line of the file sets and the value it asks for, `None` for one that asks for
+/// nothing, or why the line is not used.
+fn line_choice(e: &file::Entry<'_>) -> Result<Option<(&'static Setting, Pick)>, String> {
+    let Some(def) = definitions().find(|def| def.key == e.key) else {
+        return Err(match meant(e.key) {
+            Some(hint) => format!("unknown key `{}` ({hint})", e.key),
+            None => format!("unknown key `{}`", e.key),
+        });
+    };
+    if def.at_launch() {
+        // Not read from the file; `default` there asks for nothing.
+        return if e.value.eq_ignore_ascii_case("default") {
+            Ok(None)
+        } else {
+            Err(format!("{} is given at the launch ({}), not in this file", e.key, def.env.unwrap_or_default()))
+        };
+    }
+    match parse(def, e.value) {
+        Some(pick) => Ok(Some((def, pick))),
+        None => Err(format!("`{}` is not a value of {} ({})", e.value, e.key, file::values(def))),
+    }
+}
+
+/// What an unknown key was probably meant to be: an option's environment variable written here,
+/// or a key a letter or two away.
+fn meant(key: &str) -> Option<String> {
+    if let Some((def, var)) = definitions()
+        .filter_map(|def| Some((def, def.env?)))
+        .find(|(_, var)| var.eq_ignore_ascii_case(key))
+    {
+        return Some(if def.at_launch() {
+            format!("{var} is set in the environment at the launch, not in this file")
+        } else {
+            format!("in this file it is `{}`", def.key)
+        });
+    }
+    let key = key.to_ascii_lowercase().replace(['-', ' '], "_");
+    definitions()
+        .map(|def| (edits(&key, def.key), def.key))
+        .filter(|&(n, known)| n <= (known.len() / 5).clamp(1, 2))
+        .min()
+        .map(|(_, known)| format!("did you mean `{known}`?"))
+}
+
+/// The letters to insert, remove or change to make `a` into `b`.
+fn edits(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.bytes().enumerate() {
+            let changed = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// The lines of the file that change nothing, and why, by number.
+fn unused_lines(file: &file::File) -> Vec<(usize, String)> {
+    let mut lines: Vec<_> = file.strays().map(|line| (line, "not a `key = value` line".to_owned())).collect();
+    lines.extend(file.entries().filter_map(|e| Some((e.line, line_choice(&e).err()?))));
+    lines.sort();
+    lines
+}
+
+/// [`unused_lines`] for the console, where a wrong line is seen: the log has thousands of others.
+fn unused_note(lines: &[(usize, String)]) -> Option<String> {
+    const TOLD: usize = 4;
+    if lines.is_empty() {
+        return None;
+    }
+    let told: Vec<_> = lines.iter().take(TOLD).map(|(line, why)| format!("line {line}: {why}")).collect();
+    let more = lines.len().saturating_sub(TOLD);
+    Some(format!(
+        "settings       NOT USED, {}{}",
+        told.join("; "),
+        if more == 0 { String::new() } else { format!("; and {more} more, in the log") }
+    ))
+}
+
 /// The last valid file choice wins, with environment overrides taking
 /// precedence through `Opt::written` on both startup paths.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
@@ -703,45 +787,12 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             env: env(def),
         })
         .collect();
-    for line in file.strays() {
-        tracing::warn!(
-            "settings: {} line {line}: not a `key = value` line, ignored",
-            path.display()
-        );
+    for (line, why) in unused_lines(file) {
+        tracing::warn!("settings: {} line {line}: {why}, ignored", path.display());
     }
-    for e in file.entries() {
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
-            );
-            continue;
-        };
-        if o.def.at_launch() {
-            // Not read from the file; `default` there asks for nothing.
-            if !e.value.eq_ignore_ascii_case("default") {
-                tracing::warn!(
-                    "settings: {} line {}: {} is given at the launch ({}), not in this file; ignored",
-                    path.display(),
-                    e.line,
-                    e.key,
-                    o.def.env.unwrap_or_default()
-                );
-            }
-            continue;
-        }
-        match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
-            ),
+    for (def, pick) in file.entries().filter_map(|e| line_choice(&e).ok().flatten()) {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == def.key) {
+            o.wanted = pick;
         }
     }
     for o in &mut opts {
@@ -1720,6 +1771,44 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_that_change_nothing_are_told_with_what_was_meant() {
+        let text = "[picture]\ntaa = 0\nLARP_RESOLUTION = 2560x1440\nresolution = 2560x1440\nframe_rat = 60\n\
+                    LARP_FRAME_RATE = 60\nzzzzzzzz = 1\nwhat is this\ntaa = purple\nresolution = default\n";
+        let file = file::File::parse(text);
+        let unused = unused_lines(&file);
+        assert_eq!(unused.iter().map(|u| u.0).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9]);
+        let why = |line: usize| unused.iter().find(|u| u.0 == line).unwrap().1.as_str();
+        assert_eq!(why(3), "unknown key `LARP_RESOLUTION` (LARP_RESOLUTION is set in the environment at the launch, not in this file)");
+        assert_eq!(why(4), "resolution is given at the launch (LARP_RESOLUTION), not in this file");
+        assert_eq!(why(5), "unknown key `frame_rat` (did you mean `frame_rate`?)");
+        assert_eq!(why(6), "unknown key `LARP_FRAME_RATE` (in this file it is `frame_rate`)");
+        assert_eq!(why(7), "unknown key `zzzzzzzz`");
+        assert_eq!(why(8), "not a `key = value` line");
+        assert!(why(9).starts_with("`purple` is not a value of taa (default, "), "{}", why(9));
+        // The valid line still counts, and the wrong one after it changes nothing.
+        let opts = options(Path::new("settings.ini"), &file);
+        assert_eq!(opts.iter().find(|o| o.def.key == "taa").unwrap().written(), Some(0.0));
+
+        let note = unused_note(&unused).unwrap();
+        assert!(note.starts_with("settings       NOT USED, line 3: "), "{note}");
+        assert!(note.ends_with("; and 3 more, in the log"), "{note}");
+        assert_eq!(unused_note(&unused[..1]).unwrap().matches("line ").count(), 1);
+        assert!(unused_note(&[]).is_none());
+    }
+
+    #[test]
+    fn the_file_we_write_has_no_unused_line() {
+        assert_eq!(unused_lines(&file::File::parse(&file::default_text())), []);
+    }
+
+    #[test]
+    fn edits_counts_changes_between_keys() {
+        for (a, b, n) in [("", "", 0), ("", "abc", 3), ("abc", "", 3), ("abc", "abc", 0), ("abc", "axc", 1), ("frame_rat", "frame_rate", 1), ("kitten", "sitting", 3)] {
+            assert_eq!(edits(a, b), n, "{a} {b}");
+        }
+    }
 
     #[test]
     fn taa_off_survives_boot_and_live_upscaler_switches() {
