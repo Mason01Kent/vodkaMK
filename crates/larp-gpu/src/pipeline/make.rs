@@ -1600,9 +1600,10 @@ impl CompileStarts {
 static HERE_STARTS: CompileStarts = CompileStarts(Mutex::new(Vec::new()));
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
-/// and the last one made says the queue ran out as a worker would (in one run
-/// title threads made the last ones of world entry, and the "all
-/// made" line after it never came).
+/// and the last one made has it said that the queue ran out, as after a worker
+/// (in one run title threads made the last ones of world entry, and the "all
+/// made" line after it never came), but not by this thread, whose draw waits
+/// ([`Drained`]).
 fn make_here(p: &Pending) {
     let _compile = crate::list::inline_compile();
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
@@ -1611,7 +1612,9 @@ fn make_here(p: &Pending) {
     drop(active);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    if finished() {
+        DRAINED_HERE.note();
+    }
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -2363,13 +2366,33 @@ pub(super) fn evidence_counts() -> (bool, u64, u64) {
     (LISTING.load(Ordering::Acquire), IN_WAIT.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed))
 }
 
-/// One left the queue made.
-fn finished() {
+/// One left the queue made: whether it was the last one waiting, which the
+/// caller says ([`say_drained`], [`DRAINED_HERE`]).
+#[must_use]
+fn finished() -> bool {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-        say_drained();
+    WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+}
+
+/// The queue ran out with a pipeline a title thread made ([`make_here`]). Its
+/// draw is still waiting then, and [`say_drained`] goes through every shader
+/// and reads each translation it lets go from disk first: the progress thread
+/// does it ([`progress`]), once nothing waits.
+struct Drained(AtomicBool);
+
+impl Drained {
+    fn note(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether to say it now: with pipelines waiting again the note stays for
+    /// the next time none does.
+    fn take(&self, waiting: u64) -> bool {
+        waiting == 0 && self.0.swap(false, Ordering::Relaxed)
     }
 }
+
+static DRAINED_HERE: Drained = Drained(AtomicBool::new(false));
 
 /// `LARP_HIDE_PIPELINE_BANNER` hides progress without changing the startup hold or workers.
 fn hide_pipeline_banner() -> bool {
@@ -2624,6 +2647,9 @@ fn progress(baseline: ProgressCounts) {
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
+            if DRAINED_HERE.take(waiting) {
+                say_drained();
+            }
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
             let of = made.saturating_add(waiting);
@@ -4218,7 +4244,9 @@ fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
     WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-    finished();
+    if finished() {
+        say_drained();
+    }
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -4230,7 +4258,8 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The workers ran out of work: the "host pipelines: all made" line, after
-/// a batch of 10 or more.
+/// a batch of 10 or more. Never on a title thread: letting the translations go
+/// ([`super::shed_dxil`]) reads each from the disk first.
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
@@ -5220,6 +5249,17 @@ mod tests {
             assert_ne!(key, p.key());
         }
         assert_eq!(listed_quad_key(&recorded, &p), p.key());
+    }
+
+    #[test]
+    fn a_drain_on_a_title_thread_is_said_once_when_nothing_waits() {
+        let drained = Drained(AtomicBool::new(false));
+        assert!(!drained.take(0));
+        drained.note();
+        drained.note();
+        assert!(!drained.take(3), "pipelines wait again");
+        assert!(drained.take(0), "the note outlives the new batch");
+        assert!(!drained.take(0));
     }
 
     #[test]
