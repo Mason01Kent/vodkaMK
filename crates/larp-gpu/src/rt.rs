@@ -2870,6 +2870,28 @@ fn ended(_at: u64, gone: Option<Displaced>) {
     }
 }
 
+/// Whether `m` has a name in `[from, to)`.
+fn names_in<T>(m: &BTreeMap<u64, T>, from: u64, to: u64) -> bool {
+    m.range(from..to).next().is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn a_released_range_names_only_what_begins_in_it() {
+    let m = BTreeMap::from([(0x2000u64, ()), (0x5000, ())]);
+    for (from, to, named) in [
+        (0x1000, 0x2000, false),
+        (0x1000, 0x2001, true),
+        (0x2000, 0x3000, true),
+        (0x2001, 0x5000, false),
+        (0x4000, 0x6000, true),
+        (0x5001, u64::MAX, false),
+    ] {
+        assert_eq!(names_in(&m, from, to), named, "{from:#x}..{to:#x}");
+    }
+    assert!(!names_in(&BTreeMap::<u64, ()>::new(), 0, u64::MAX));
+}
+
 /// The streaming allocator takes back `[at, at + len)` of its arena (`crate::pager`, a block or
 /// a small page's slots, beside `crate::pieces::released`): the structures named in it end, as
 /// [`freed`] ends one. On the console a prebuilt structure is bytes of its resource's memory
@@ -2885,9 +2907,16 @@ pub(crate) fn released(at: usize, len: usize) {
         return;
     }
     let (from, to) = (at as u64, at as u64 + len as u64);
+    // Most of what goes back names no structure. Ask that beside the other
+    // readers: the write lock would wait for them, and hold up the next ones,
+    // with the title's pager stopped behind this call.
+    if !map_read().as_ref().is_some_and(|m| names_in(m, from, to)) {
+        return;
+    }
     let ended_here: Vec<(u64, Displaced)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
+        // (Looked up again: the lock was let go of since.)
         let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
         names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
     };
