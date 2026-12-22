@@ -842,13 +842,14 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    for (a, n) in changed_runs(now, was) {
+    visit_changed_runs(now, was, |a, n| {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
             title.copy_from_slice(card);
             runs.push((at + a, n));
         }
-    }
+        true
+    });
 }
 
 /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
@@ -1938,21 +1939,23 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
-/// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+// Visit the maximal runs of differing bytes in order. A visitor returning
+// false stops the scan, including in the middle of an AVX2 block.
+fn visit_changed_runs(now: &[u8], was: &[u8], visit: impl FnMut(usize, usize) -> bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: Runtime feature detection precedes the call.
-        return unsafe { changed_runs_avx2(now, was) };
+        return unsafe { visit_changed_runs_avx2(now, was, visit) };
     }
-    changed_runs_scalar(now, was)
+    visit_changed_runs_scalar(now, was, visit)
 }
 
-fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn visit_changed_runs_scalar(
+    now: &[u8],
+    was: &[u8],
+    mut visit: impl FnMut(usize, usize) -> bool,
+) -> bool {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -1969,18 +1972,23 @@ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        if !visit(first, i - first) {
+            return false;
+        }
     }
-    runs
+    true
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn visit_changed_runs_avx2(
+    now: &[u8],
+    was: &[u8],
+    mut visit: impl FnMut(usize, usize) -> bool,
+) -> bool {
     use std::arch::x86_64::*;
 
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut start = None;
     let mut i = 0;
     while n - i >= 32 {
@@ -1997,7 +2005,9 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while edges != 0 {
             let pos = i + edges.trailing_zeros() as usize;
             if let Some(begin) = start.take() {
-                runs.push((begin, pos - begin));
+                if !visit(begin, pos - begin) {
+                    return false;
+                }
             } else {
                 start = Some(pos);
             }
@@ -2009,21 +2019,123 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         match (start, now[j] != was[j]) {
             (None, true) => start = Some(j),
             (Some(begin), false) => {
-                runs.push((begin, j - begin));
+                if !visit(begin, j - begin) {
+                    return false;
+                }
                 start = None;
             }
             _ => {}
         }
     }
-    if let Some(begin) = start {
-        runs.push((begin, n - begin));
-    }
+    start.is_none_or(|begin| visit(begin, n - begin))
+}
+
+// The snapshot path updates the reference itself. Finish borrowing it
+// before applying the changes.
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    visit_changed_runs(now, was, |a, n| {
+        runs.push((a, n));
+        true
+    });
     runs
+}
+
+// The current page slice must fit before we change its bytes or charge copies.
+// On failure the caller discards the partial list and settles the flights.
+fn card_changes(now: &[u8], was: &[u8], left: &mut usize, runs: &mut Vec<(usize, usize)>) -> bool {
+    runs.clear();
+    let fits = visit_changed_runs(now, was, |a, n| {
+        if runs.len() == *left {
+            return false;
+        }
+        runs.push((a, n));
+        true
+    });
+    if fits {
+        *left -= runs.len();
+    }
+    fits
 }
 
 #[cfg(test)]
 mod changed_run_avx2_tests {
-    use super::changed_runs;
+    use super::{PAGE, card_changes, changed_runs, merge_piece};
+
+    #[test]
+    fn a_rejected_slice_leaves_the_remaining_copy_budget_untouched() {
+        let mut page = vec![0; PAGE];
+        let old = page.clone();
+        let mut left = 512;
+        for i in (0..PAGE).step_by(2) {
+            page[i] = 1;
+        }
+        let mut runs = Vec::with_capacity(left);
+        let capacity = runs.capacity();
+        assert!(!card_changes(&page, &old, &mut left, &mut runs));
+        assert_eq!(runs.capacity(), capacity);
+        assert_eq!(runs.len(), 512);
+        assert_eq!(left, 512);
+        assert!(card_changes(&page[..1024], &old, &mut left, &mut runs));
+        assert_eq!(runs.len(), 512);
+        assert_eq!(left, 0);
+        assert!(!card_changes(&page, &old, &mut left, &mut runs));
+        assert!(card_changes(&old, &old, &mut left, &mut runs));
+        assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn rejecting_a_second_slice_preserves_the_first_charge() {
+        let mut page = [0; 1026];
+        for byte in page.iter_mut().step_by(2) {
+            *byte = 1;
+        }
+        let old = [0; 1026];
+        let mut left = 512;
+        let mut runs = Vec::new();
+        assert!(card_changes(&page[..2], &old[..2], &mut left, &mut runs));
+        assert_eq!(left, 511);
+        assert!(!card_changes(&page[2..], &old[2..], &mut left, &mut runs));
+        assert_eq!(left, 511);
+        assert!(card_changes(&page[2..1024], &old[2..1024], &mut left, &mut runs));
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn merge_appends_only_changed_runs_the_title_does_not_already_hold() {
+        let old = [0u8; 99];
+        let mut now = old;
+        now[31..34].fill(1);
+        now[64] = 2;
+        now[98] = 3;
+        let mut title = [7u8; 99];
+        title[64] = 2;
+        let mut expected = title;
+        expected[31..34].fill(1);
+        expected[98] = 3;
+        let mut runs = vec![(1, 1)];
+        merge_piece(&now, &old, &mut title, 10, &mut runs);
+        assert_eq!(runs, [(1, 1), (41, 3), (108, 1)]);
+        assert_eq!(title, expected);
+    }
+
+    #[test]
+    fn excess_run_in_a_block_tail_or_at_the_end_rejects_the_whole_slice() {
+        let old = [0; 71];
+        let mut runs = Vec::new();
+        for last in [3, 31, 32, 63, 64, 67, 70] {
+            let mut page = old;
+            page[0] = 1;
+            page[last] = 1;
+            let mut left = 1;
+            assert!(!card_changes(&page, &old, &mut left, &mut runs));
+            assert_eq!(left, 1);
+            assert_eq!(runs, [(0, 1)]);
+            assert!(card_changes(&page[..last], &old, &mut left, &mut runs));
+            assert_eq!(left, 0);
+            assert_eq!(runs, [(0, 1)]);
+        }
+    }
 
     #[test]
     fn changed_runs_preserve_boundaries_and_unequal_lengths() {
@@ -2094,9 +2206,12 @@ mod changed_run_avx2_tests {
                 }
                 for (n, m) in [(len, len), (len, longer), (longer, len)] {
                     let (now, was) = (&now[..n], &was[..m]);
-                    let expected = super::changed_runs_scalar(now, was);
-                    // SAFETY: The runtime check above guarantees AVX2 support.
-                    let actual = unsafe { super::changed_runs_avx2(now, was) };
+                    let mut expected = Vec::new();
+                    super::visit_changed_runs_scalar(now, was, |a, n| {
+                        expected.push((a, n));
+                        true
+                    });
+                    let actual = changed_runs(now, was);
                     assert_eq!(actual, expected, "now={n}, was={m}, density={density}");
                 }
             }
@@ -3615,7 +3730,8 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
+        let mut title = None;
+        let mut runs = Vec::new();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3643,7 +3759,7 @@ impl Shadow {
                     continue;
                 }
                 let n = hi - lo;
-                let title = &mut title[..n];
+                let title = &mut title.get_or_insert_with(|| vec![0u8; PAGE])[..n];
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
                 // title memory is read until the title's bytes are in: with
@@ -3664,13 +3780,11 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
+                    if !card_changes(title, held, runs_left, &mut runs) {
                         MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
                         return true;
                     }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
                         MERGED[1].fetch_add(1, Ordering::Relaxed);
