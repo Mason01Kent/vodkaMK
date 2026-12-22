@@ -219,7 +219,36 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
+/// Handles the worker looks at in one hold of the lock, and its pause before
+/// the next. The walk passes every handle there is, on a thread of low
+/// priority: with the lock held for all of it, a storage worker or a title
+/// thread with a handle to change waited for the whole walk, and every
+/// reader behind that one. The pause is not spare: the lock is not fair, and
+/// a thread that takes it again at once keeps out the writer it just woke.
+const WALK_SLICE: usize = 4096;
+const WALK_PAUSE: std::time::Duration = std::time::Duration::from_micros(500);
+
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
+    // A submission never waits for the lock, so it does not give it up either.
+    let slice = match caller {
+        Caller::Worker => WALK_SLICE,
+        Caller::Submission => usize::MAX,
+    };
+    candidates_by(lock, sparse, caller, slice, || std::thread::sleep(WALK_PAUSE))
+}
+
+/// [`candidates`], `slice` handles at a time, with `pause` called between
+/// two slices and no lock held. A handle can change behind the walk: the
+/// groups are a proposal, and [`still_movable`] asks again, in the critical
+/// section that shows the new texture, that every member still shows the
+/// group's texture with no change since, and that they are all its users.
+fn candidates_by(
+    lock: &RwLock<Option<Mips>>,
+    sparse: &[u64],
+    caller: Caller,
+    slice: usize,
+    mut pause: impl FnMut(),
+) -> Option<Vec<Group>> {
     let mut sparse_rank: crate::host::FastMap<u64, usize> =
         crate::host::FastMap::with_capacity_and_hasher(sparse.len(), crate::host::FastHash::new());
     for (i, &h) in sparse.iter().enumerate() {
@@ -249,39 +278,53 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         drop(write);
         guard = caller.acquire_read(lock)?;
     }
-    let m = guard.as_ref()?;
     let mut groups: crate::host::FastMap<*const Hosted, Group> = crate::host::FastMap::default();
     let mut blocked: crate::host::FastSet<*const Hosted> = crate::host::FastSet::default();
-    for (index, slot) in m.slots.iter().enumerate() {
-        let Some(r) = slot.record.as_ref() else {
-            continue;
-        };
-        let Some((_, _, hosted)) = r.shown.as_ref() else {
-            continue;
-        };
-        let Some(at) = rank(hosted.heap()) else {
-            continue;
-        };
-        let key = Arc::as_ptr(hosted);
-        if !movable(r, hosted) {
-            blocked.insert(key);
-            continue;
+    let mut from = 0usize;
+    loop {
+        let slots = &guard.as_ref()?.slots;
+        let to = from.saturating_add(slice).min(slots.len());
+        for (index, slot) in slots.iter().enumerate().take(to).skip(from) {
+            let Some(r) = slot.record.as_ref() else {
+                continue;
+            };
+            let Some((_, _, hosted)) = r.shown.as_ref() else {
+                continue;
+            };
+            let Some(at) = rank(hosted.heap()) else {
+                continue;
+            };
+            let key = Arc::as_ptr(hosted);
+            if !movable(r, hosted) {
+                blocked.insert(key);
+                continue;
+            }
+            // (The group holds the texture, so no other can take its address
+            // while the lock is let go.)
+            let group = groups.entry(key).or_insert_with(|| Group {
+                rank: at,
+                hosted: hosted.clone(),
+                name: r.shown_name,
+                handles: Vec::new(),
+            });
+            if group.name != r.shown_name {
+                blocked.insert(key);
+            }
+            group.handles.push(Member {
+                handle: handle_of(index as u32, slot.generation),
+                next_change: r.next_change,
+                row_epoch: r.loaded.as_ref().map(|l| l.row_epoch),
+            });
         }
-        let group = groups.entry(key).or_insert_with(|| Group {
-            rank: at,
-            hosted: hosted.clone(),
-            name: r.shown_name,
-            handles: Vec::new(),
-        });
-        if group.name != r.shown_name {
-            blocked.insert(key);
+        if to >= slots.len() {
+            break;
         }
-        group.handles.push(Member {
-            handle: handle_of(index as u32, slot.generation),
-            next_change: r.next_change,
-            row_epoch: r.loaded.as_ref().map(|l| l.row_epoch),
-        });
+        from = to;
+        drop(guard);
+        pause();
+        guard = caller.acquire_read(lock)?;
     }
+    let m = guard.as_ref()?;
     let mut order: Vec<_> = groups
         .into_iter()
         .filter(|(key, group)| !blocked.contains(key) && users_all_shown(&m.store, group))

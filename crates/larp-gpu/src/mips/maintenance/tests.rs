@@ -108,6 +108,59 @@ fn shared_texture_has_one_copy_and_switches_every_handle_and_store_together() {
 }
 
 #[test]
+fn a_walk_in_slices_lets_writers_in_and_finds_what_one_hold_finds() {
+    let (m, old, handles) = fixture(5, false);
+    let lock = RwLock::new(Some(m));
+    let whole = candidates(&lock, &[7], Caller::Worker).unwrap();
+    for (slice, expected) in [(1, 4), (2, 2), (4, 1), (5, 0), (usize::MAX, 0)] {
+        let mut pauses = 0;
+        let order = candidates_by(&lock, &[7], Caller::Worker, slice, || {
+            assert!(lock.try_write().is_ok(), "a writer gets the lock between two slices");
+            pauses += 1;
+        })
+        .unwrap();
+        assert_eq!(pauses, expected);
+        assert_eq!((whole.len(), order.len()), (1, 1));
+        assert!(Arc::ptr_eq(&order[0].hosted, &old));
+        assert_eq!(order[0].handles.iter().map(|h| h.handle).collect::<Vec<_>>(), handles);
+    }
+}
+
+#[test]
+fn a_handle_changed_behind_the_walk_is_never_moved() {
+    for race in 0..3 {
+        let (m, _, handles) = fixture(3, false);
+        let lock = RwLock::new(Some(m));
+        let mut walked = 0;
+        let order = candidates_by(&lock, &[7], Caller::Worker, 1, || {
+            walked += 1;
+            if walked != 1 {
+                return;
+            }
+            // The first handle has been looked at, the others have not.
+            let mut guard = lock.try_write().unwrap();
+            let m = guard.as_mut().unwrap();
+            let r = record(m, handles[0]).unwrap();
+            match race {
+                // It lets the texture go: one user less than members.
+                0 => {
+                    r.shown = None;
+                    m.store.by_name.get_mut(&NAME).unwrap().users -= 1;
+                }
+                // It opened and closed a change, still showing the texture.
+                1 => r.next_change += 1,
+                // Its index has another handle now.
+                _ => m.slots[0].generation += 1,
+            }
+        })
+        .unwrap();
+        assert_eq!(order.len(), usize::from(race != 0), "race {race}");
+        let mut m = lock.into_inner().unwrap().unwrap();
+        assert!(order.iter().all(|group| !still_movable(&mut m, group)), "race {race}");
+    }
+}
+
+#[test]
 fn stale_group_is_abandoned_if_one_alias_or_store_user_changes() {
     for race in 0..7 {
         let (m, _, handles) = fixture(2, false);
