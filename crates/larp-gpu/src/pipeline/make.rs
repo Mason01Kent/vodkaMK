@@ -1067,9 +1067,9 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         return Some(made);
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
         if !p.computes() {
@@ -1080,7 +1080,9 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
             super::created::note_quad(&base.key);
         }
     }
-    start(p, REQUESTED);
+    if first || !on_its_way(p.queue_state.load(Ordering::Relaxed)) {
+        start(p, REQUESTED);
+    }
     wait_until_ready(p, frame);
     let result = p.made.get();
     #[cfg(feature = "replay")]
@@ -1100,6 +1102,18 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         }
     }
     result
+}
+
+/// Whether an ask after the first has nothing to add for a pipeline in
+/// `state`, so that the draws left out while it is made take no lock.
+///
+/// Asked for, it stays in the queue until a worker or a title thread makes
+/// it. One being made can still be released as asked for by nobody
+/// ([`Pending::make`]), but only before the first ask has the queue's lock
+/// ([`start`]). That ask then finds it released and queues it again, for
+/// every later one too.
+fn on_its_way(state: u8) -> bool {
+    matches!(state, REQUESTED | MAKING)
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
@@ -4983,6 +4997,25 @@ mod tests {
         let unasked = Arc::new(Pending::new(Vec::new(), None));
         queue.bump(&unasked);
         assert!(!queue.has_jobs());
+    }
+
+    #[test]
+    fn a_first_ask_queues_again_what_was_released_while_a_later_one_passed() {
+        assert_eq!([NOT_QUEUED, QUEUED, REQUESTED, MAKING].map(on_its_way), [false, false, true, true]);
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        // A second draw sees it being made and leaves the lock alone. The
+        // worker lets it go before the first draw's ask reaches the queue.
+        assert!(on_its_way(p.queue_state.load(Ordering::Relaxed)));
+        assert!(p.release_if_unasked());
+        p.asked.store(7, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        // Asked for, it is kept from now on: no ask need look again.
+        assert!(!p.release_if_unasked());
+        assert!(on_its_way(p.queue_state.load(Ordering::Relaxed)));
     }
 
     #[test]
