@@ -4335,6 +4335,9 @@ enum Source {
     Own(usize),
 }
 
+/// How many entries ahead a table build hints at descriptors.
+#[cfg(target_arch = "x86_64")]
+const STAND_AHEAD: usize = 3;
 const STAGED_MEMO_SETS: usize = 256;
 const STAGED_MEMO_HAS_CARRIED: u8 = 1 << 5;
 
@@ -4924,7 +4927,7 @@ impl StagedMemo {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         // Only look at the coherent CPU snapshot. Do not read a title slot
         // again, decode a resource, or mark a memo entry ready on a hint.
-        let Some(&words) = i.checked_add(3).and_then(|j| records.get(j)) else { return };
+        let Some(&words) = i.checked_add(STAND_AHEAD).and_then(|j| records.get(j)) else { return };
         let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else { return };
         if self.enabled {
             let set = &self.data.entries[Self::index(Self::key(&r))];
@@ -14165,6 +14168,19 @@ impl State {
             }
             let mut lasts_mask = 0u8;
             built.found.clear();
+            // Most of a fill is the fill before. Where nothing moved under
+            // it, keep those entries in one pass, with no look at the
+            // descriptor they name. A compiled layout has one entry a slot,
+            // so none of the entries left to the loop can touch their words.
+            let unchanged = if from_before && shape.is_some() && !streaming_changed && dirty_mask == 0
+                && cfg!(not(feature = "diagnostics"))
+            {
+                built.keep_unchanged(&snapshot.entries, &mut lasts_mask)
+            } else {
+                0
+            };
+            carried += u64::from(unchanged.count_ones());
+            let is_unchanged = |i: usize| i < 64 && unchanged >> i & 1 != 0;
             // Small static projections name only shared read inputs.
             // Keep the original layout order and carry predicates. Holes,
             // unlisted entries and UAVs never publish an answer here.
@@ -14180,8 +14196,11 @@ impl State {
             let prefetch = self.flags.stand_prefetch && staged_here.is_some();
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
-                if prefetch {
+                if prefetch && !is_unchanged(i + STAND_AHEAD) {
                     self.staged_memo.prefetch_ahead(&snapshot.entries, i);
+                }
+                if is_unchanged(i) {
+                    continue;
                 }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -16696,6 +16715,36 @@ impl Built {
         let dirty = dirty_mask & (1 << lasts as u8) != 0;
         self.entries[i] = if dirty { old | OWED } else { old };
         self.note_owed(k, dirty || old & OWED != 0, lasts, lasts_mask);
+    }
+
+    /// The first pass of a build from the list before ([`Self::before`]),
+    /// for a layout with one entry a slot while no count moved: carries
+    /// ([`Self::carry_entry`]) each of its first 64 entries whose record is
+    /// the same and whose word stands as it is, and returns them, a bit by
+    /// the entry's place in the layout. A word that names bytes by their
+    /// place is left to the caller, which lists the slots of those in the
+    /// entries' order.
+    fn keep_unchanged(&mut self, current: &[[u64; 4]], lasts_mask: &mut u8) -> u64 {
+        let mut unchanged = 0u64;
+        let mut next_bytes = 0;
+        for i in 0..self.entries.len().min(64) {
+            let old = self.before[i];
+            let k = old & crate::tablefill::INDEX;
+            if self.before_bytes.get(next_bytes) == Some(&k) {
+                next_bytes += 1;
+                continue;
+            }
+            let stands = match Own::of(old) {
+                Own::None => true,
+                Own::Place => self.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+                Own::View | Own::Refused | Own::Deferred => false,
+            };
+            if stands && records_eq_nonzero(&self.records[i], &current[i]) {
+                self.carry_entry(i, k, old, 0, lasts_mask);
+                unchanged |= 1 << i;
+            }
+        }
+        unchanged
     }
 
     #[inline]
@@ -21435,6 +21484,91 @@ mod lasts_tests {
         assert_eq!(built.lasts_mask & base.dirty_mask(tex_only), 0);
         assert_ne!(built.lasts_mask & base.dirty_mask(buf_changed), 0);
         assert_eq!(Lasts::of((Lasts::Textures as u32) << LASTS_SHIFT), Lasts::Textures);
+    }
+
+    #[test]
+    fn keeping_unchanged_entries_first_matches_carrying_them_in_order() {
+        use super::{Entry, Own, records_eq_nonzero, walked};
+        use crate::tablefill::INDEX;
+        use larp_shader::emit::CONSTANTS_IN_HEAP;
+        const OWNS: [Own; 5] = [Own::None, Own::View, Own::Refused, Own::Place, Own::Deferred];
+        const LASTS: [Lasts; 4] = [Lasts::Buffers, Lasts::Opening, Lasts::List, Lasts::Textures];
+        let mut seed = 7u64;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let mut kept = 0;
+        for len in [1usize, 3, 20, 63, 64, 65, 90] {
+            for _ in 0..40 {
+                let mut words = vec![0u32; len];
+                let (mut before, mut before_bytes, mut records) = (Vec::new(), Vec::new(), Vec::new());
+                for i in 0..len {
+                    // The slots lie in another order than the entries.
+                    let k = (len - 1 - i) as u32;
+                    let own = OWNS[pick(5)];
+                    let in_heap = own == Own::Place && pick(4) != 0;
+                    let word = if in_heap { CONSTANTS_IN_HEAP | k } else { k + 1 };
+                    if in_heap && pick(2) == 0 {
+                        before_bytes.push(k);
+                    }
+                    words[k as usize] = word;
+                    before.push(walked(k, &Entry { word, shift: 0, owed: pick(4) == 0, lasts: LASTS[pick(4)], own }));
+                    // (A record of zeros is no record, the same or not.)
+                    records.push(if pick(8) == 0 { [0; 4] } else { [i as u64 + 1; 4] });
+                }
+                let current: Vec<[u64; 4]> = records.iter().map(|&r| if pick(4) == 0 { [999; 4] } else { r }).collect();
+                // The carry loop of `State::stand`, with and without the pass.
+                let run = |first: bool| {
+                    let mut b = Built {
+                        entries: before.iter().map(|e| e & INDEX).collect(),
+                        before: before.clone(),
+                        before_bytes: before_bytes.clone(),
+                        words: words.clone(),
+                        at: vec![0; len],
+                        records: records.clone(),
+                        ..Default::default()
+                    };
+                    b.reset_owing();
+                    let mut mask = 0u8;
+                    let unchanged = if first { b.keep_unchanged(&current, &mut mask) } else { 0 };
+                    let mut carried = unchanged.count_ones();
+                    let mut next_bytes = 0;
+                    for i in 0..len {
+                        if i < 64 && unchanged >> i & 1 != 0 {
+                            continue;
+                        }
+                        let (old, k) = (b.before[i], b.entries[i] & INDEX);
+                        let was_bytes = b.before_bytes.get(next_bytes) == Some(&k);
+                        next_bytes += usize::from(was_bytes);
+                        let carries = records_eq_nonzero(&b.records[i], &current[i])
+                            && match Own::of(old) {
+                                Own::None => true,
+                                Own::Place => was_bytes || b.words[k as usize] & CONSTANTS_IN_HEAP != 0,
+                                Own::View | Own::Refused | Own::Deferred => false,
+                            };
+                        if carries {
+                            b.carry_entry(i, k, old, 0, &mut mask);
+                            if was_bytes {
+                                b.bytes.push(k);
+                            }
+                            carried += 1;
+                        } else {
+                            b.mark_found(k);
+                            let owed = k % 3 == 0;
+                            let entry = Entry { word: 1000 + k, shift: 0, owed, lasts: Lasts::Buffers, own: Own::None };
+                            b.write_entry(i, 1, current[i], &entry);
+                            b.note_owed(k, owed, entry.lasts, &mut mask);
+                        }
+                    }
+                    (unchanged, (b.entries, b.words, b.at, b.records, b.bytes, b.owing, b.owed, b.found, mask, carried))
+                };
+                let (unchanged, with) = run(true);
+                assert_eq!(with, run(false).1, "{len} entries");
+                kept += unchanged.count_ones();
+            }
+        }
+        assert!(kept > 1000, "the pass kept only {kept}");
     }
 
     #[test]
