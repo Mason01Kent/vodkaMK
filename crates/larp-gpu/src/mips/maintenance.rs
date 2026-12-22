@@ -325,12 +325,14 @@ fn candidates_by(
         guard = caller.acquire_read(lock)?;
     }
     let m = guard.as_ref()?;
-    let mut order: Vec<_> = groups
+    let (kept, refused): (Vec<_>, Vec<_>) = groups
         .into_iter()
-        .filter(|(key, group)| !blocked.contains(key) && users_all_shown(&m.store, group))
-        .map(|(_, group)| group)
-        .collect();
+        .partition(|(key, group)| !blocked.contains(key) && users_all_shown(&m.store, group));
     drop(guard);
+    // A texture let go of behind the walk has its last owner here, and goes
+    // with no lock held.
+    drop(refused);
+    let mut order: Vec<_> = kept.into_iter().map(|(_, group)| group).collect();
     // Keep the continuation after a full refusal budget stable even
     // though the map groups aliases in arbitrary iteration order.
     order.sort_unstable_by_key(|group| (group.rank, group.handles[0].handle));

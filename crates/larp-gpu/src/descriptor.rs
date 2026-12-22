@@ -1191,6 +1191,11 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
+                if self.index.capacity() == 0 {
+                    // Each time it is full, the table moves every entry with the
+                    // lock held. Begin past the sizes it would grow through.
+                    self.index.reserve(16 << 10);
+                }
                 self.index.insert(view, i);
                 self.mark_live(i, self.list[i as usize].1);
                 if ownerless {

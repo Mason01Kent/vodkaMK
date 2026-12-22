@@ -2662,9 +2662,11 @@ fn progress(baseline: ProgressCounts) {
         let mut last_activity = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let waiting = WAITING.load(Ordering::Relaxed);
+            let mut waiting = WAITING.load(Ordering::Relaxed);
             if DRAINED_HERE.take(waiting) {
                 say_drained();
+                // That can take a while, and more may wait by now.
+                waiting = WAITING.load(Ordering::Relaxed);
             }
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
