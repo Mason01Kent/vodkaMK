@@ -17005,13 +17005,15 @@ impl Host {
         tick();
         if crate::poolheap::reset_due() {
             // A frame count alone says nothing about GPU completion. Drain
-            // both queues once per reset, under the submission lock, before
+            // both queues once per clearing, under the submission lock, before
             // touching descriptors or starting this submission. No pool,
             // view or slot lock is held while waiting for the relay.
             self.settle(&mut submitted, WHY_SYNC);
             if let Some(keys) = crate::poolheap::reset_views() {
                 let slots = crate::descriptor::unmake_reset_views(&keys);
-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+                if slots > 0 {
+                    tracing::info!(slots, "view slots: cleared of the targets the title let go");
+                }
             }
         }
         let behind = late && flying();

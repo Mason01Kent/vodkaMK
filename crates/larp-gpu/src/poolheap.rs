@@ -60,7 +60,9 @@
 //! last resource in it.
 //!
 //! Sharing is for a card that has no room for a host copy each
-//! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! (`crate::cardmem::share_pool`); with room, nothing here is used but the
+//! clearing of the view slots that still hold a target the title let go
+//! ([`gone`]).
 //! Even when sharing, the previous scene colour sampled by water gets
 //! disjoint memory by default where the budget permits ([`AliasPolicy`]).
 //!
@@ -232,31 +234,69 @@ impl State {
     }
 }
 
-/// Keys from retired layouts only. As in slotfree, allow three submit
+/// The bytes of targets outside a layout let go before their slots are
+/// cleared. A clearing drains both queues and walks every slot, so a small
+/// target let go in play must not cause one; a frame reset lets go of far more.
+const LOOSE_LEAST: u64 = 128 << 20;
+
+/// Keys from retired layouts, and of targets outside a layout once they are
+/// worth a clearing. Allow three submit
 /// frames for lists recorded before a reset to reach the queues. The host
 /// must still drain those queues before changing any shader-visible slot.
 #[derive(Default)]
 struct ResetViews {
     after: u64,
     keys: HashSet<u64>,
+    /// Clearings in a row that left slots for another try.
+    tries: u32,
+    /// Of targets outside a layout, not yet [`LOOSE_LEAST`] together.
+    loose: HashSet<u64>,
+    loose_bytes: u64,
 }
 
 impl ResetViews {
+    /// A target of `bytes` outside a layout is gone. Its slots wait until
+    /// what they may hold together is worth a clearing, or go with one that
+    /// is coming (not with another try, which such a target would hurry).
+    fn enqueue_loose(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64) {
+        self.loose.extend(keys);
+        self.loose_bytes = self.loose_bytes.saturating_add(bytes);
+        if self.loose_bytes >= LOOSE_LEAST || (self.tries == 0 && !self.keys.is_empty()) {
+            let keys = std::mem::take(&mut self.loose);
+            self.enqueue(keys, frame);
+        }
+    }
+
     fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
         let mut keys = keys.into_iter();
         if let Some(first) = keys.next() {
             self.keys.insert(first);
             self.keys.extend(keys);
+            self.keys.extend(self.loose.drain());
+            self.loose_bytes = 0;
+            // The long wait of slots left for another try is not for new keys.
+            if std::mem::take(&mut self.tries) > 0 {
+                self.after = 0;
+            }
             // Even a duplicate arrival needs its full recording grace period.
             self.after = self.after.max(frame.saturating_add(3));
         }
+    }
+
+    /// Slots a clearing had to leave. One the title holds can stay so for
+    /// long, and each try drains the queues: every next one waits twice as long.
+    fn retry(&mut self, keys: HashSet<u64>, frame: u64) {
+        self.tries = (self.tries + 1).min(9);
+        self.keys.extend(keys);
+        self.after = self.after.max(frame.saturating_add(3 << (self.tries - 1)));
     }
 
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
         if self.keys.is_empty() || frame < self.after || started != finished {
             return None;
         }
-        Some(std::mem::take(self).keys)
+        self.after = 0;
+        Some(std::mem::take(&mut self.keys))
     }
 }
 
@@ -277,6 +317,12 @@ pub(crate) fn reset_views() -> Option<HashSet<u64>> {
     Some(keys)
 }
 
+/// The keys waiting for a clearing, taken without its waits.
+#[cfg(test)]
+pub(crate) fn waiting_views() -> HashSet<u64> {
+    state().as_mut().map(|s| std::mem::take(&mut s.reset.keys)).unwrap_or_default()
+}
+
 /// Called only after releasing every heap's slot locks.
 pub(crate) fn retry_views(keys: HashSet<u64>) {
     if keys.is_empty() {
@@ -284,7 +330,7 @@ pub(crate) fn retry_views(keys: HashSet<u64>) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    s.reset.enqueue(keys, crate::frame::current());
+    s.reset.retry(keys, crate::frame::current());
     RESET_AFTER.store(s.reset.after, Release);
 }
 
@@ -341,15 +387,31 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
 }
 
 /// Resource::drop calls us before descriptor::forget invalidates the views.
-pub(crate) fn gone(object: usize, address: usize) {
-    let id = state().as_mut().and_then(|s| s.remove_member(object, address));
-    let Some(id) = id.filter(|_| let_go()) else { return };
+/// `address`: of an object at one. `target`: the bytes of its host copy, if it
+/// is a texture shaders or draws write.
+///
+/// A slot keeps the host copy it shows until the title writes another view
+/// there. After a frame reset it writes some slots of its old targets no more,
+/// and those would keep them on the card. (Slots of views of an address,
+/// `View::Placed`, have no object to end with and are not cleared here.)
+pub(crate) fn gone(object: usize, address: Option<usize>, target: Option<u64>) {
+    let id = address.and_then(|at| state().as_mut().and_then(|s| s.remove_member(object, at)));
+    if !let_go() || (id.is_none() && target.is_none()) {
+        return;
+    }
     // Never take the view table lock under STATE.
     let keys = crate::descriptor::pool_view_keys(object);
-    if !keys.is_empty() && let Some(s) = state().as_mut() {
-        s.release_views(id, keys, crate::frame::current());
-        RESET_AFTER.store(s.reset.after, Release);
+    if keys.is_empty() {
+        return;
     }
+    let frame = crate::frame::current();
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    match id {
+        Some(id) => s.release_views(id, keys, frame),
+        None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame),
+    }
+    RESET_AFTER.store(s.reset.after, Release);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -1793,6 +1855,51 @@ mod reset_tests {
         reset.enqueue([11], u64::MAX - 1);
         assert!(reset.take(u64::MAX - 1, (61, 61)).is_none());
         assert_eq!(reset.take(u64::MAX, (61, 61)), Some(HashSet::from([11])));
+    }
+
+    #[test]
+    fn slots_left_for_another_try_wait_longer_each_time() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 0);
+        let mut frame = 3;
+        for wait in [3, 6, 12, 24, 48, 96, 192, 384, 768, 768] {
+            let keys = reset.take(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame);
+            assert!(reset.take(frame + wait - 1, (5, 5)).is_none());
+            frame += wait;
+        }
+        // New keys do not wait as long, and take the old ones along.
+        let keys = reset.take(frame, (5, 5)).unwrap();
+        reset.retry(keys, frame);
+        reset.enqueue([2], frame + 1);
+        reset.enqueue([3], frame);
+        assert!(reset.take(frame + 3, (5, 5)).is_none());
+        assert_eq!(reset.take(frame + 4, (5, 5)), Some(HashSet::from([1, 2, 3])));
+    }
+
+    #[test]
+    fn targets_outside_a_layout_wait_until_they_are_worth_a_clearing() {
+        let mut reset = ResetViews::default();
+        reset.enqueue_loose([1, 2], LOOSE_LEAST - 1, 10);
+        assert_eq!(reset.after, 0);
+        assert!(reset.take(20, (50, 50)).is_none());
+        reset.enqueue_loose([3], 1, 30);
+        // The rest of the same reset goes along, after its own grace.
+        reset.enqueue_loose([4], 1, 31);
+        assert!(reset.take(33, (70, 70)).is_none());
+        assert_eq!(reset.take(34, (70, 70)), Some(HashSet::from([1, 2, 3, 4])));
+        assert_eq!((reset.after, reset.loose_bytes), (0, 0));
+        // A layout's clearing takes them too.
+        reset.enqueue_loose([5], 1, 40);
+        reset.enqueue([7], 41);
+        let keys = reset.take(44, (80, 80)).unwrap();
+        assert_eq!(keys, HashSet::from([5, 7]));
+        assert_eq!(reset.loose_bytes, 0);
+        // One let go while slots wait for another try does not hurry it.
+        reset.retry(keys, 44);
+        reset.enqueue_loose([6], 1, 45);
+        assert_eq!(reset.take(47, (90, 90)), Some(HashSet::from([5, 7])));
+        assert_eq!(reset.loose, HashSet::from([6]));
     }
 
     #[test]

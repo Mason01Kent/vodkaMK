@@ -744,6 +744,35 @@ mod twin_tests {
 
     #[test]
     #[ignore = "requires an isolated D3D12 device"]
+    fn a_slot_lets_a_released_target_go_once_cleared() {
+        crate::host::host().expect("D3D12 device");
+        let others = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| crate::host::references(texture) - 1;
+        let heap = crate::descriptor::test_view_heap();
+        let slots = heap.host().unwrap();
+        for (width, height, flags, cleared) in [(8192, 4096, 5, 1), (4, 4, 0, 0)] {
+            let memory = [0u8; 256];
+            // The target's 128 MB are enough for a clearing by themselves.
+            let desc = ResourceDesc { width, height, flags, ..depth(28) };
+            let r = new_address_resource(memory.as_ptr() as u64, desc, 0, std::ptr::null());
+            let this = std::ptr::from_ref(&*r).cast();
+            let mut record = [0u64; 4];
+            let handle = record.as_mut_ptr() as u64;
+            crate::descriptor::create_srv(std::ptr::null(), this, std::ptr::null(), handle);
+            let texture = hosted(this, true).expect("a host copy").0.texture.clone();
+            slots.mirror_for_heap_pass(2, handle);
+            assert!(slots.keeps(2));
+            drop(r);
+            // The slot (and the paging queue, a read-only one).
+            let held = others(&texture);
+            assert!(held == 1 || flags == 0);
+            assert_eq!(crate::descriptor::unmake_reset_views(&crate::poolheap::waiting_views()), cleared);
+            assert_eq!(others(&texture), held - cleared);
+            assert_eq!(slots.keeps(2), cleared == 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
     fn depth_plane_is_absent_until_first_request_and_then_shared() {
         for (format, split) in [(55, false), (40, false), (118, true), (45, true)] {
             let desc = depth(format);
@@ -3009,6 +3038,7 @@ impl Drop for Resource {
                 );
             }
         }
+        let target = made.as_ref().filter(|_| !fills(&self.desc)).map(|(host, _)| host.bytes);
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
@@ -3017,9 +3047,11 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
+        let address = match self.backing {
+            Backing::Address(at) => Some(at as usize),
+            _ => None,
+        };
+        crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, target);
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
