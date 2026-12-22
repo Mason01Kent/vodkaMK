@@ -4195,8 +4195,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
-    let mut scratch_memo = ScratchMemo::new();
     let mut jobs = Vec::new();
+    // Beside each job, the scratch address of its description.
+    let mut given: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -4204,42 +4205,115 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
-            // memory requirement for the output acceleration structure is the same as in the
-            // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            // In particular a Radeon compaction-flag mismatch promotes the
-            // refit to a full build. Place an oversized BLAS in a slab now,
-            // while it is safe to consult the title's allocation table.
-            let standing = if job.flags & PERFORM_UPDATE != 0 {
-                let m = map_read();
-                m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                    let flags = resolved_build_flags(
-                        job.flags, Some(s.update_source()), job.top, job.geom_sig, ready.rt_host,
-                    );
-                    (flags & PERFORM_UPDATE != 0).then_some(s.size)
-                })
-            } else {
-                None
-            };
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
-            };
-            let scratch_need = job.scratch_size(standing.is_some());
-            let full_tlas = job.top && ready.rt_host.full_tlas_builds;
-            let Ok(scratch) = title_scratch(
-                scratches[i as usize], &ordered_scratches, scratch_need, full_tlas, &mut scratch_memo,
-            ) else { continue };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            job.placement = placement;
-            job.scratch = scratch;
             jobs.push(job);
+            given.push(scratches[i as usize]);
         }
     }
+    // The structures the updates are made in, all under one read of the map. It is let go of
+    // before the loop: [`placed`] takes locks of the title's. What the map says when the
+    // builds are recorded decides again ([`record_jobs`]).
+    let mut standing = {
+        let m = jobs.iter().any(|j| j.flags & PERFORM_UPDATE != 0).then(map_read);
+        update_sizes(&jobs, ready.rt_host, |dest| {
+            let s = m.as_ref()?.as_ref()?.get(&dest)?;
+            Some((s.update_source(), s.size))
+        })
+    }
+    .into_iter();
+    let mut given = given.into_iter();
+    let mut scratch_memo = ScratchMemo::new();
+    // The destinations of builds refused so far, whose structures ended with them
+    // ([`placed`]): a later update of the call finds none there.
+    let mut refused: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+    jobs.retain_mut(|job| {
+        let scratch_at = given.next().unwrap_or(0);
+        // An update writes where its source stands and needs the source's bytes (D3D12: "the
+        // memory requirement for the output acceleration structure is the same as in the
+        // input"), not a full build's: the title updates a compacted structure in the range
+        // it allocated at the compacted size. An update with no structure to update is made
+        // a full build ([`record_jobs`]) and needs a full build's.
+        // In particular a Radeon compaction-flag mismatch promotes the
+        // refit to a full build. Place an oversized BLAS in a slab now,
+        // while it is safe to consult the title's allocation table.
+        let standing = standing.next().flatten().filter(|_| !refused.contains(&job.dest));
+        let (need, what) = match standing {
+            Some(size) => (size, "an update"),
+            None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
+            None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+        };
+        let scratch_need = job.scratch_size(standing.is_some());
+        let full_tlas = job.top && ready.rt_host.full_tlas_builds;
+        let Ok(scratch) =
+            title_scratch(scratch_at, &ordered_scratches, scratch_need, full_tlas, &mut scratch_memo)
+        else {
+            return false;
+        };
+        let Some(placement) = placed(job.dest, need, job.top, what) else {
+            refused.push(job.dest);
+            return false;
+        };
+        job.placement = placement;
+        job.scratch = scratch;
+        true
+    });
     record(list, jobs, false);
+}
+
+/// For each of `jobs`, in order, the size of the structure an update is made in: `None` for a
+/// full build, and for an update that will be made one ([`resolved_build_flags`]).
+/// `standing`: the newest structure at a destination, what an update asks of its source
+/// ([`Structure::update_source`]) and its size.
+fn update_sizes(
+    jobs: &[Job],
+    policy: &crate::vendor::HostPolicy,
+    standing: impl Fn(u64) -> Option<((bool, bool, u32, u64), u64)>,
+) -> smallvec::SmallVec<[Option<u64>; 16]> {
+    jobs.iter()
+        .map(|job| {
+            if job.flags & PERFORM_UPDATE == 0 {
+                return None;
+            }
+            let (source, size) = standing(job.dest)?;
+            let flags = resolved_build_flags(job.flags, Some(source), job.top, job.geom_sig, policy);
+            (flags & PERFORM_UPDATE != 0).then_some(size)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn only_updates_with_a_matching_structure_take_its_size() {
+    use crate::vendor::{HostPolicy, Vendor};
+    let policy = HostPolicy::defaults(Vendor::Nvidia, 0, "", false, || None);
+    // Empty bottom levels (type 1, no geometry).
+    let header = [1u32, 0, 0, 0, 0, 0];
+    let jobs: Vec<Job> = [
+        (0x1000, ALLOW_UPDATE),
+        (0x2000, ALLOW_UPDATE | PERFORM_UPDATE),
+        (0x3000, ALLOW_UPDATE | PERFORM_UPDATE),
+        (0x4000, ALLOW_UPDATE | PERFORM_UPDATE),
+        (0x2000, ALLOW_UPDATE | PERFORM_UPDATE),
+    ]
+    .into_iter()
+    .map(|(dest, flags)| {
+        let mut job = job(dest, header.as_ptr() as u64).unwrap();
+        (job.flags, job.geom_sig) = (flags, 7);
+        job
+    })
+    .collect();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let sizes = update_sizes(&jobs, &policy, |dest| {
+        asked.borrow_mut().push(dest);
+        match dest {
+            // Its source, then one of another layout, then none at all.
+            0x2000 => Some(((false, true, ALLOW_UPDATE, 7), 8192)),
+            0x3000 => Some(((false, true, ALLOW_UPDATE, 8), 4096)),
+            _ => None,
+        }
+    });
+    assert_eq!(sizes.as_slice(), [None, Some(8192), None, None, Some(8192)]);
+    // A full build asks nothing of what stands.
+    assert_eq!(*asked.borrow(), [0x2000, 0x3000, 0x4000, 0x2000]);
 }
 
 impl Job {
