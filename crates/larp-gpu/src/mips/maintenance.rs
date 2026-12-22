@@ -220,7 +220,12 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
 }
 
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let mut sparse_rank: crate::host::FastMap<u64, usize> =
+        crate::host::FastMap::with_capacity_and_hasher(sparse.len(), crate::host::FastHash::new());
+    for (i, &h) in sparse.iter().enumerate() {
+        sparse_rank.entry(h).or_insert(i);
+    }
+    let rank = |heap: u64| sparse_rank.get(&heap).copied();
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()
@@ -245,8 +250,8 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         guard = caller.acquire_read(lock)?;
     }
     let m = guard.as_ref()?;
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked = HashSet::new();
+    let mut groups: crate::host::FastMap<*const Hosted, Group> = crate::host::FastMap::default();
+    let mut blocked: crate::host::FastSet<*const Hosted> = crate::host::FastSet::default();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else {
             continue;
