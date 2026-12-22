@@ -509,11 +509,15 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 }
 
 /// The title released a resource.
-pub(crate) fn forget(resource: usize) {
+pub(crate) fn forget(resource: usize, host_written: bool) {
     // Its memory may be given to other textures now (one run: most of the
     // lines of `placed_in_host_written` were views in memory a released
-    // texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    // texture had held). Only a resource the host wrote is in the list
+    // ([`host_written`] sets the mark first), and most never are: for those
+    // neither the lock nor the walk through all of it.
+    if host_written {
+        HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -745,6 +749,25 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 #[cfg(test)]
 mod alias_tests {
     use super::*;
+
+    #[test]
+    fn only_a_host_written_resource_leaves_the_list() {
+        // Addresses and a resource no other test has.
+        let (first, second, resource) = (0x7fff_dead_0000u64, 0x7fff_dead_2000u64, 0x7fff_0001usize);
+        let held = || {
+            let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.range(first..=second).map(|(at, d)| (*at, d.5)).collect::<Vec<_>>()
+        };
+        for (at, of) in [(first, resource), (second, resource + 1)] {
+            HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (4096, 64, 64, 1, 28, of));
+        }
+        forget(resource, false);
+        assert_eq!(held(), [(first, resource), (second, resource + 1)]);
+        forget(resource, true);
+        assert_eq!(held(), [(second, resource + 1)]);
+        forget(resource + 1, true);
+        assert!(held().is_empty());
+    }
 
     #[test]
     fn alias_writes_emit_war_and_raw_on_all_subresources_in_common() {

@@ -3052,7 +3052,10 @@ impl Drop for Resource {
             _ => None,
         };
         crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, target);
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::texture::forget(
+            std::ptr::from_ref::<Resource>(self) as usize,
+            self.host.host_written.load(std::sync::atomic::Ordering::Relaxed),
+        );
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
