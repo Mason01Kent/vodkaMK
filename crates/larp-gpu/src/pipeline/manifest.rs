@@ -123,6 +123,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DESC_READ_YIELD",
     "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_DSTORAGE_STARVATION_GUARD",
+    "LARP_DSTORAGE_ZLIB_ROTATE",
+    "LARP_FRAME_BATCH_POOL",
+    "LARP_FRAME_BATCH_RECOVERY",
     "LARP_OPUS_AVX2_SILK",
     "LARP_HOT_FLAGS_CACHE",
     "LARP_THIN_BOOST_CAP_STREAMING",
@@ -209,6 +212,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
+    // Changes pipelines, but so does the settings file: `Parts::aniso16` has the outcome.
+    "LARP_ANISO_16",
+    // Three switches in a table of the title's (`apps/larp`, `gi_ultra`); no shader changes.
+    "LARP_FULL_REFLECTIONS",
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
     // How many host lists take the same title recordings, in the same order.
     "LARP_CARRIERS", "LARP_CARRIER_SMALL_WORDS", "LARP_CARRIER_MAX_WORDS", "LARP_CARRIER_MAX_SEGMENTS",
@@ -263,6 +270,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
+    "LARP_PANEL_POSITION",
+    "LARP_MENU_SCALE",
+    "LARP_OVERLAY_OPACITY",
     "LARP_PANEL_KEY",
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
@@ -896,6 +906,9 @@ struct Parts {
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
+    /// Whether the static samplers filter at 16x (`crate::sampler::aniso16`):
+    /// asked by the settings file or the environment.
+    aniso16: bool,
     /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -918,6 +931,7 @@ impl Parts {
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
+        part(&[u8::from(self.aniso16)]);
         for module in &self.modules {
             part(module);
         }
@@ -953,6 +967,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
+        aniso16: crate::sampler::aniso16(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
@@ -1199,6 +1214,7 @@ mod tests {
             diagnostics: false,
             replacements: [3; 32],
             samplers: b"title places",
+            aniso16: true,
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -1220,7 +1236,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -1232,6 +1248,7 @@ mod tests {
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
+            ("the title's own anisotropy", |p| p.aniso16 = false),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
@@ -1319,6 +1336,9 @@ mod tests {
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_LAND_PROTECT",
             "LARP_DSTORAGE_TOPOLOGY_V2",
+            "LARP_DSTORAGE_ZLIB_ROTATE",
+            "LARP_FRAME_BATCH_POOL",
+            "LARP_FRAME_BATCH_RECOVERY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_PRIORITY_BOOST", "LARP_TITLE_PRIORITY_MAX", "LARP_CORES", "LARP_AUDIO_CORES", "LARP_AUDIO_LOGICAL_CAP",
@@ -1402,8 +1422,12 @@ mod tests {
             "LARP_DSTORAGE_WORKERS", "LARP_INFLATE",
             "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_LAND_PROTECT",
             "LARP_DSTORAGE_TOPOLOGY_V2",
+            "LARP_DSTORAGE_ZLIB_ROTATE",
+            "LARP_FRAME_BATCH_POOL",
+            "LARP_FRAME_BATCH_RECOVERY",
             "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
+            "LARP_PANEL_POSITION", "LARP_MENU_SCALE", "LARP_OVERLAY_OPACITY",
             "LARP_FRAME_PACING", "LARP_PSO_ACTIVITY",
             "LARP_FRAME_WAITABLE_TIMER",
             "LARP_FRAME_FLIP_CAP_ONLY",
@@ -1465,12 +1489,12 @@ mod tests {
         for key in [
             "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
             "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
-            "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
+            "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS", "LARP_ANISO_16", "LARP_FULL_REFLECTIONS",
         ] {
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
-                for value in ["0", "1", "auto", "dry", "16", "768"] {
+                for value in ["0", "1", "auto", "dry", "16", "768", "sharp", "soft", "off"] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                     assert_eq!(base.identity(), changed.identity());
