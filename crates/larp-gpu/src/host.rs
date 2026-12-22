@@ -10040,8 +10040,41 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
-    flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
+fn flagged_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> FastSet<(usize, u32)> {
+    flags.filter(|f| f.2).map(|f| (f.0, f.1)).collect()
+}
+
+#[cfg(test)]
+mod flagged_pieces_tests {
+    use super::{FastSet, flagged_pieces};
+
+    /// Pieces of `copies` copies as a plan's ranges name them: each piece of 0..64 once, those of
+    /// 48..80 again under a second range, and one in `every` flagged under the first only.
+    fn plan(copies: usize, every: usize) -> Vec<(usize, u32, bool)> {
+        (0..copies)
+            .flat_map(|copy| {
+                let at = 0x1_0000_0000 + copy * 0x140;
+                (0..64u32)
+                    .map(move |p| (at, p, (copy * 64 + p as usize).is_multiple_of(every)))
+                    .chain((48..80).map(move |p| (at, p, false)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_piece_flagged_under_one_range_is_fetched_under_all() {
+        let flags = [(1, 5, true), (1, 5, false), (2, 5, false), (1, 6, false), (2, 7, true), (2, 7, true)];
+        let fetched = flagged_pieces(flags.into_iter());
+        assert_eq!(fetched, FastSet::from_iter([(1, 5), (2, 7)]));
+        assert!(flagged_pieces(std::iter::empty()).is_empty());
+        for every in [1, 3, 64, 5000] {
+            let flags = plan(40, every);
+            let plain: std::collections::BTreeSet<_> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+            let fetched = flagged_pieces(flags.iter().copied());
+            assert_eq!(fetched.len(), plain.len());
+            assert!(flags.iter().all(|f| fetched.contains(&(f.0, f.1)) == plain.contains(&(f.0, f.1))));
+        }
+    }
 }
 
 /// The most host lists in the air before the submitting thread waits for
@@ -13736,7 +13769,7 @@ impl Host {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
                     // transition back to `COMMON` explicitly so subsequent lists
                     // in the same batch observe the copied bytes (no submit-end decay).
-                    let mut seen = std::collections::HashSet::with_capacity(owned.len());
+                    let mut seen = FastSet::with_capacity_and_hasher(owned.len(), FastHash::default());
                     let to_common: Vec<D3D12_RESOURCE_BARRIER> = owned
                         .iter()
                         .filter(|send| seen.insert(send.copy.buffer.as_raw() as usize))
@@ -15701,19 +15734,14 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for plan in plans {
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, flagged)
-                        })
+                let fetched = flagged_pieces(plan.ranges.iter().flat_map(|r| {
+                    (0..r.span.pieces).map(move |p| {
+                        let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
+                        (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, flagged)
                     })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                }));
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -15919,9 +15947,9 @@ impl Host {
                 if !plan.inflight || plan.ranges.iter().any(|r| !r.compared) {
                     return false;
                 }
-                // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+                // Pieces (copy, number) the compare flagged under any range
+                // ([`flagged_pieces`]), with their ticket.
+                let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -15939,26 +15967,20 @@ impl Host {
                             }
                             tickets.insert((copy, r.span.first + p), entry);
                         }
-                        flags.push((copy, r.span.first + p, flag != 0));
                     }
                 }
-                let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
-                        let piece = r.span.first + p;
-                        if !fetched.contains(&(copy, piece)) {
+                        let Some(&k) = tickets.get(&(copy, r.span.first + p)) else {
                             continue;
-                        }
+                        };
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo >= hi || !seen.insert((copy, lo, hi)) {
                             continue;
                         }
                         let from = inflight_piece_from(&r.span, p);
-                        let Some(&k) = tickets.get(&(copy, piece)) else {
-                            return false;
-                        };
                         if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
                             return false;
                         }
@@ -16169,7 +16191,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize)>,
     ) {
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -17794,7 +17816,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::default());
         }
         hand_back(&back);
         if let Some(card) = card {
