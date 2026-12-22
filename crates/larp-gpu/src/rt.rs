@@ -2322,7 +2322,8 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
 /// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
 const LIVE_SLAB_MIN: u64 = 2 << 20;
 
-/// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444).
+/// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444), begun again
+/// from its start only once nothing holds it ([`LiveSlabs`]).
 /// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
 /// binary-searches `table` in VRAM instead of across PCIe, with upload-buffer fallback.
 struct LiveSlab {
@@ -2350,7 +2351,89 @@ struct LiveSlabCursor {
     used: u64,
 }
 
-static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+/// Full slabs kept to be filled again, so that a run of bottom-level changes does not make and
+/// release a buffer every few tables.
+const LIVE_SLABS_RESTING: usize = 2;
+
+/// The slab being filled, and full ones resting. Everything that may still read a slab holds
+/// it: a snapshot by its [`LiveGpu`] (the cache's, a recording's, a submission step's), and a
+/// list whose commands name its memory until its reset, after its last submission has finished
+/// ([`upload_instance_table`]). So a resting slab with no other holder is read by nothing.
+struct LiveSlabs {
+    current: Option<LiveSlabCursor>,
+    resting: Vec<Arc<LiveSlab>>,
+}
+
+impl LiveSlabs {
+    const fn new() -> Self {
+        Self { current: None, resting: Vec::new() }
+    }
+
+    /// `total` bytes nothing has: of the current slab, else of a resting one nothing else
+    /// holds, which takes its place.
+    fn carve(&mut self, total: u64) -> Option<(Arc<LiveSlab>, u64)> {
+        if let Some(c) = &mut self.current
+            && let Some(end) = c.used.checked_add(total).filter(|&end| end <= c.slab.cap)
+        {
+            let at = std::mem::replace(&mut c.used, end);
+            return Some((c.slab.clone(), at));
+        }
+        // (`get_mut` answers for the only holder alone, and sees all that the
+        // ones before it did. More are made only from here, under this lock.)
+        let i = self.resting.iter_mut().position(|s| s.cap >= total && Arc::get_mut(s).is_some())?;
+        let slab = self.resting.swap_remove(i);
+        let full = self.current.replace(LiveSlabCursor { slab: slab.clone(), used: total });
+        self.resting.extend(full.map(|c| c.slab));
+        Some((slab, 0))
+    }
+
+    /// `slab`, just made with `used` bytes taken, is filled from now on, and the one before it
+    /// rests. The one it leaves no place for is returned, to be dropped with no lock held.
+    fn install(&mut self, slab: Arc<LiveSlab>, used: u64) -> Option<Arc<LiveSlab>> {
+        let full = self.current.replace(LiveSlabCursor { slab, used })?;
+        self.resting.push(full.slab);
+        (self.resting.len() > LIVE_SLABS_RESTING).then(|| self.resting.remove(0))
+    }
+}
+
+static LIVE_SLABS: Mutex<LiveSlabs> = Mutex::new(LiveSlabs::new());
+
+fn live_slabs() -> std::sync::MutexGuard<'static, LiveSlabs> {
+    LIVE_SLABS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_live_slab_is_filled_again_only_once_nothing_holds_it() {
+    let slab = |cap| Arc::new(LiveSlab { resource: None, data: std::ptr::null_mut(), gpu: 0, cap, bytes: None });
+    let mut slabs = LiveSlabs::new();
+    assert!(slabs.carve(256).is_none());
+    let first = slab(512);
+    let name = Arc::as_ptr(&first);
+    assert!(slabs.install(first.clone(), 256).is_none());
+    let (snapshot, at) = slabs.carve(256).unwrap();
+    assert_eq!((Arc::as_ptr(&snapshot), at), (name, 256));
+    // Full, and the current one: never begun again from there.
+    drop((first, snapshot));
+    assert!(slabs.carve(256).is_none());
+    // At rest, but a list still names its memory.
+    let list = slabs.current.as_ref().unwrap().slab.clone();
+    assert!(slabs.install(slab(512), 512).is_none());
+    assert!(slabs.carve(256).is_none());
+    drop(list);
+    // Nothing holds it: too small for one table, begun again for another.
+    assert!(slabs.carve(1024).is_none());
+    let (again, at) = slabs.carve(384).unwrap();
+    assert_eq!((Arc::as_ptr(&again), at), (name, 0));
+    assert!(slabs.carve(256).is_some_and(|(s, at)| Arc::as_ptr(&s) != name && at == 0));
+    // The rest are bounded, and the one left out comes back to be dropped.
+    for _ in 0..LIVE_SLABS_RESTING {
+        slabs.install(slab(512), 512);
+    }
+    assert_eq!(slabs.resting.len(), LIVE_SLABS_RESTING);
+    assert!(slabs.install(slab(512), 512).is_some());
+    assert_eq!(slabs.resting.len(), LIVE_SLABS_RESTING);
+}
 
 /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
 struct LiveGpu {
@@ -2361,19 +2444,7 @@ struct LiveGpu {
 
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
-    let existing = {
-        let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-        cur.as_mut().and_then(|c| {
-            let end = c.used.checked_add(total)?;
-            if end <= c.slab.cap {
-                let at = c.used;
-                c.used = end;
-                Some((c.slab.clone(), at))
-            } else {
-                None
-            }
-        })
-    };
+    let existing = live_slabs().carve(total);
     let (slab, slice_at) = match existing {
         Some(pair) => pair,
         None => {
@@ -2387,10 +2458,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             let gpu = unsafe { resource.GetGPUVirtualAddress() };
             let bytes = Some(CountedBytes::new(&LIVE_TABLES, cap));
             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap, bytes });
-            let old = {
-                let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
-            };
+            let old = live_slabs().install(slab.clone(), total);
             drop(old);
             (slab, 0)
         }
@@ -2580,6 +2648,9 @@ pub(crate) fn trim_live_tables() {
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
     if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
         crate::host::retire(old);
+        // No top level is built for now: the slabs kept for the next ones go too.
+        let resting = std::mem::take(&mut live_slabs().resting);
+        drop(resting);
     }
 }
 
@@ -2699,9 +2770,13 @@ fn instance_table<T>(
 
 fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
     if let Some(gpu) = &live.gpu
-        && let Some(res) = &gpu.slab.resource
+        && gpu.slab.resource.is_some()
     {
-        list.keep(res);
+        // The slab itself, not its buffer alone: it is not filled again
+        // ([`LiveSlabs`]) while a list may read it.
+        if list.first(Arc::as_ptr(&gpu.slab) as usize) {
+            list.hold(Box::new(gpu.slab.clone()));
+        }
         return Some([gpu.table_gpu, gpu.offsets_gpu]);
     }
     // Fallback when LiveSlab allocation failed: pack into per-list upload scratch.
