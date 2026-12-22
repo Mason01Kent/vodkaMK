@@ -38,7 +38,28 @@ impl Written {
     }
 
     pub(super) fn add(&mut self, n: usize, upload: impl Fn(usize) -> Upload) {
-        self.0.extend((0..n).map(upload).filter(|c| c.len != 0).map(|c| (c.to, c.at, c.at.saturating_add(c.len))));
+        // Most drains append in destination order. Join touching writes as
+        // they arrive so a long contiguous run occupies just one slot.
+        let mut ranges = (0..n).map(upload).filter(|c| c.len != 0).map(|c| (c.to, c.at, c.at.saturating_add(c.len)));
+        while let Some(range) = ranges.next() {
+            if let Some(last) = self.0.last_mut() {
+                if (range.0, range.1) < (last.0, last.1) {
+                    // A write can bridge several earlier ranges. Normalize
+                    // the entire union, including the already joined prefix.
+                    self.0.push(range);
+                    self.0.extend(ranges);
+                    return self.normalize();
+                }
+                if range.0 == last.0 && range.1 <= last.2 {
+                    last.2 = last.2.max(range.2);
+                    continue;
+                }
+            }
+            self.0.push(range);
+        }
+    }
+
+    fn normalize(&mut self) {
         self.0.sort_unstable();
         self.0.dedup_by(|next, last| {
             let joined = next.0 == last.0 && next.1 <= last.2;
@@ -159,6 +180,25 @@ fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_joins_runs_and_handles_a_late_bridge_across_drains() {
+        let mut written = Written::default();
+        let up = |to, at, len| Upload { to, at, len, from: 1, offset: 0, class: 0 };
+        written.add(256, |i| up(1, i as u64 * 4, 4));
+        assert_eq!(written.0, [(1, 0, 1024)]);
+        assert!(!written.meets(1, |_| up(1, 1024, 1)));
+        let next = [(1, 1028, 2), (1, 1030, 3), (1, 1023, 6), (0, 0, 2), (2, 7, 0), (1, 3, 4)];
+        written.add(next.len(), |i| {
+            let (to, at, len) = next[i];
+            up(to, at, len)
+        });
+        assert_eq!(written.0, [(0, 0, 2), (1, 0, 1033)]);
+        assert!(written.meets(1, |_| up(1, 1025, 1)));
+        assert!(!written.meets(1, |_| up(2, 1025, 1)));
+        written.clear();
+        assert!(!written.meets(1, |_| up(0, 0, 2)));
+    }
 
     #[test]
     fn direct_uploads_fold_only_matching_adjacent_ranges() {
