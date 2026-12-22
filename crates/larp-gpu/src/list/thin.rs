@@ -615,10 +615,13 @@ impl Front {
         }
     }
 
-    fn hand_over(&mut self) {
-        let Some(recording) = &self.recording else { return };
+    /// Adds the words written so far to the recording. Whether no thread had
+    /// it: it is scheduled from here on, and the caller queues it or
+    /// translates it.
+    fn append_words(&mut self) -> bool {
+        let Some(recording) = &self.recording else { return false };
         if self.words.is_empty() {
-            return;
+            return false;
         }
         // Closed fronts will not record again until `begin()`; leave them empty
         // instead of holding a warm 5 KiB chunk buffer idle on every closed list.
@@ -629,25 +632,27 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
-        let schedule = {
-            let mut inner = held(&recording.inner);
-            inner.chunks.push(words);
-            inner.advance_by(&recording.handed_words, word_count);
-            inner.advance(&recording.handed);
-            // Keep the front's allocation warm. Membership spans chunks,
-            // including pins that are now owned by the translator.
-            inner.refs.append(&mut self.refs);
-            let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
-            if newly_scheduled && let Some(t) = inner.trace_mut() {
-                t.queued = Some(std::time::Instant::now());
-            }
-            newly_scheduled
-        };
-        if !schedule {
-            // A thread (of ours, or the title's) is on it and takes this
-            // chunk too, in order.
+        let mut inner = held(&recording.inner);
+        inner.chunks.push(words);
+        inner.advance_by(&recording.handed_words, word_count);
+        inner.advance(&recording.handed);
+        // Keep the front's allocation warm. Membership spans chunks,
+        // including pins that are now owned by the translator.
+        inner.refs.append(&mut self.refs);
+        let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
+        if newly_scheduled && let Some(t) = inner.trace_mut() {
+            t.queued = Some(std::time::Instant::now());
+        }
+        newly_scheduled
+    }
+
+    fn hand_over(&mut self) {
+        if !self.append_words() {
+            // Nothing to hand over, or a thread (of ours, or the title's) is
+            // on it and takes this chunk too, in order.
             return;
         }
+        let Some(recording) = &self.recording else { return };
         // Not deferring: translated here, at once, as without the deferral
         // ([`adapt`]). Not while this thread rewrites a global table: the
         // translation would wait for the rewrite it is inside.
@@ -3352,16 +3357,22 @@ pub(crate) fn for_external(this: This) -> This {
     if !is_front(this) {
         return this;
     }
-    let recording = {
+    let (recording, ours) = {
         let mut front = locked_front(this);
-        front.hand_over();
-        front.recording.clone()
+        let ours = front.append_words();
+        (front.recording.clone(), ours)
     };
     let Some(recording) = recording else { return std::ptr::null() };
     // What is recorded outside the stream may leave the list of ours in a
     // state of its own, or key what it records by that list: it shares it
     // with no other recording ([`carriers`]).
     recording.solo.store(true, Relaxed);
+    if ours {
+        // No thread has it and this one needs it now: translated here, as
+        // after a claim. Queued first, it woke a translator that found the
+        // queue empty, or that took it and was waited for.
+        recording.run_guarded();
+    }
     recording.wait(false);
     recording.back()
 }
@@ -9148,6 +9159,38 @@ mod elision_tests {
         assert_eq!(rec.handed.load(Acquire), 2);
         assert!(rec.run(true).is_none() && rec.done());
         assert_eq!(submitted(&[this]), [back]);
+    }
+
+    #[test]
+    fn a_call_outside_the_stream_translates_what_no_thread_has_without_queueing_it() {
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
+        let rec = locked_front(this).recording.clone().unwrap();
+        // The words are the caller's to translate, and no worker's to find.
+        topology(this, 4);
+        assert!(locked_front(this).append_words());
+        assert!(held(&rec.inner).scheduled);
+        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &rec)));
+        // With a thread at it, what comes after is that thread's too.
+        topology(this, 5);
+        assert!(!locked_front(this).append_words());
+        assert!(!locked_front(this).append_words(), "nothing written since");
+        rec.run_guarded();
+        assert!(!held(&rec.inner).scheduled);
+        assert_eq!((rec.handed.load(Acquire), rec.translated.load(Acquire)), (2, 2));
+        // The call itself: all that came before it is translated, on one list.
+        let back = for_external(this);
+        assert!(!back.is_null() && back == rec.back());
+        for calls in 1..=3 {
+            topology(this, 4);
+            assert_eq!(for_external(this), back);
+            assert_eq!(rec.handed.load(Acquire), 2 + calls);
+            assert_eq!(rec.translated.load(Acquire), 2 + calls);
+            assert!(!held(&rec.inner).scheduled);
+        }
+        assert!(rec.solo.load(Relaxed) && !rec.done());
+        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &rec)));
     }
 
     #[test]
